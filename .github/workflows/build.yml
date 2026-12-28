@@ -49,9 +49,18 @@ jobs:
           #define QT_VERSION_STR "4.8.7"
           #include "../../src/corelib/global/qglobal.h"
           EOF
-          # QtCore/qconfig.h forwards to a configure-generated header; use the
-          # distributed default config instead.
-          printf '#include "qconfig-dist.h"\n' > "$GITHUB_WORKSPACE/qt4/src/corelib/global/qconfig.h"
+          # QtCore/qconfig.h forwards to a configure-generated header; synthesize
+          # the Linux x86_64 opensource config that Qt's configure would emit.
+          cat > "$GITHUB_WORKSPACE/qt4/src/corelib/global/qconfig.h" <<'EOF'
+          #ifndef QT_EDITION
+          #  define QT_EDITION QT_EDITION_OPENSOURCE
+          #endif
+          #define Q_BIG_ENDIAN 4321
+          #define Q_LITTLE_ENDIAN 1234
+          #define Q_BYTE_ORDER Q_LITTLE_ENDIAN
+          #define QT_ARCH_X86_64
+          #define QT_LARGEFILE_SUPPORT 64
+          EOF
           grep QT_VERSION_STR "$GITHUB_WORKSPACE/qt4/include/QtCore/qglobal.h"
 
       - name: Build FFmpeg static libavformat
