@@ -42,8 +42,14 @@ jobs:
           set -e
           test -f "$GITHUB_WORKSPACE/qt4/include/QtCore/QObject"
           test -f "$GITHUB_WORKSPACE/qt4/include/QtCore/qglobal.h"
-          grep QT_VERSION_STR "$GITHUB_WORKSPACE/qt4/src/corelib/global/qglobal.h"
           grep -q '"4.8.7"' "$GITHUB_WORKSPACE/qt4/src/corelib/global/qglobal.h"
+          # Upstream QtCore/qglobal.h is only a forwarding #include; CMake reads
+          # QT_VERSION_STR literally from this file, so declare it explicitly.
+          cat > "$GITHUB_WORKSPACE/qt4/include/QtCore/qglobal.h" <<'EOF'
+          #define QT_VERSION_STR "4.8.7"
+          #include "../../src/corelib/global/qglobal.h"
+          EOF
+          grep QT_VERSION_STR "$GITHUB_WORKSPACE/qt4/include/QtCore/qglobal.h"
 
       - name: Build FFmpeg static libavformat
         working-directory: src
