@@ -18,6 +18,14 @@ jobs:
           path: src
           fetch-depth: 1
 
+      - name: Checkout Qt 4.8.7 headers mirror
+        uses: actions/checkout@v4
+        with:
+          repository: rochus-keller-archive/Qt-4.8.7
+          ref: master
+          path: qt4
+          fetch-depth: 1
+
       - name: Install build dependencies
         run: |
           sudo apt-get -o Acquire::Retries=2 update
@@ -29,18 +37,13 @@ jobs:
             libxrender-dev libxcomposite-dev libxdamage1 xauth xvfb xdotool \
             python3 fonts-dejavu-core
 
-      - name: Fetch Qt 4.8.7 headers
+      - name: Verify Qt 4.8.7 headers
         run: |
           set -e
-          mkdir -p "$RUNNER_TEMP/qt4src"
-          curl -fL --retry 3 --connect-timeout 30 \
-            -o "$RUNNER_TEMP/qt4src/qt.tar.gz" \
-            https://download.qt.io/archive/qt/4.8/4.8.7/qt-everywhere-opensource-src-4.8.7.tar.gz
-          tar -xzf "$RUNNER_TEMP/qt4src/qt.tar.gz" -C "$RUNNER_TEMP/qt4src"
-          cp -a "$RUNNER_TEMP/qt4src/qt-everywhere-src-4.8.7/include" "$RUNNER_TEMP/qt4"
-          test -f "$RUNNER_TEMP/qt4/QtCore/QObject"
-          grep QT_VERSION_STR "$RUNNER_TEMP/qt4/QtCore/qglobal.h"
-          grep -q '"4.8.7"' "$RUNNER_TEMP/qt4/QtCore/qglobal.h"
+          test -f "$GITHUB_WORKSPACE/qt4/include/QtCore/QObject"
+          test -f "$GITHUB_WORKSPACE/qt4/include/QtCore/qglobal.h"
+          grep QT_VERSION_STR "$GITHUB_WORKSPACE/qt4/src/corelib/global/qglobal.h"
+          grep -q '"4.8.7"' "$GITHUB_WORKSPACE/qt4/src/corelib/global/qglobal.h"
 
       - name: Build FFmpeg static libavformat
         working-directory: src
@@ -49,7 +52,7 @@ jobs:
       - name: Build allplay-tesla
         working-directory: src
         env:
-          QT4_INCLUDE: ${{ runner.temp }}/qt4
+          QT4_INCLUDE: ${{ github.workspace }}/qt4/include
         run: ./scripts/build.sh --native --jobs 4
 
       - name: Package deploy tarball
