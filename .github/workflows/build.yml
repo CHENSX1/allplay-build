@@ -1,4 +1,4 @@
-name: Build allplay-tesla
+name: Build allplay-tesla (dock bottom + full-range BT.709 fix)
 
 on:
   workflow_dispatch:
@@ -26,6 +26,62 @@ jobs:
           path: qt4
           fetch-depth: 1
 
+      - name: Apply dock-bottom and full-range BT.709 patches
+        working-directory: src
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def sub(path, old, new):
+              p = Path(path)
+              s = p.read_text()
+              assert old in s, f'anchor not found in {path}'
+              p.write_text(s.replace(old, new, 1))
+              print('patched', path)
+
+          # 1) CarPlay status bar / dock at bottom (1) instead of driver side (2)
+          sub('core/projection/carplay/airplay/info.cpp',
+              '    // Keep the dock on the driver\'s side when multiple areas are advertised.\n'
+              '    if (splitEnabled) area.emplace_back("viewAreaStatusBarEdge", u(2));',
+              '    // Put the CarPlay dock at the bottom instead of the driver\'s side (left).\n'
+              '    if (splitEnabled) area.emplace_back("viewAreaStatusBarEdge", u(1));')
+
+          # 2) Mesa vaPutSurface assumes limited range; skip VAAPI for full-range frames
+          sub('src/receiver/native_video.cpp',
+              '    if (!s.pixmap || frame->format != AV_PIX_FMT_VAAPI || !frame->hw_frames_ctx ||\n'
+              '        frame->width <= 0 || frame->height <= 0 || frame->width > 8192 || frame->height > 8192)\n'
+              '        return false;',
+              '    if (!s.pixmap || frame->format != AV_PIX_FMT_VAAPI || !frame->hw_frames_ctx ||\n'
+              '        frame->width <= 0 || frame->height <= 0 || frame->width > 8192 || frame->height > 8192)\n'
+              '        return false;\n'
+              '    // Mesa vaPutSurface always converts YUV as limited range (16..235).\n'
+              '    // iPhone CarPlay sends full-range BT.709 (0..255); expanding it again\n'
+              '    // clips highlights so light map tiles and white icons turn pure white.\n'
+              '    // Let the swscale software path handle full-range frames with srcRange=1.\n'
+              '    if (frame->color_range == AVCOL_RANGE_JPEG) return false;')
+
+          # 3) Software scaler must respect the source color range
+          sub('src/receiver/receiver.cpp',
+              '        uint8_t* out[4] = {pixels + (image.y*width + image.x)*4};\n'
+              '        int stride[4] = {width*4};\n'
+              '        if (sws_scale(scaler, f->data, f->linesize, 0, f->height, out, stride) != image.h)',
+              '        const auto* coeff = sws_getCoefficients(f->colorspace == AVCOL_SPC_BT709 ? SWS_CS_ITU709 : SWS_CS_ITU601);\n'
+              '        if (sws_setColorspaceDetails(scaler, coeff, f->color_range == AVCOL_RANGE_JPEG,\n'
+              '                                     coeff, 1, 0, 1 << 16, 1 << 16) < 0)\n'
+              '            return false;\n'
+              '        uint8_t* out[4] = {pixels + (image.y*width + image.x)*4};\n'
+              '        int stride[4] = {width*4};\n'
+              '        if (sws_scale(scaler, f->data, f->linesize, 0, f->height, out, stride) != image.h)')
+
+          # 4) Park display VAAPI path has the same limited-range problem
+          sub('src/receiver/park_display.cpp',
+              '    bool accelerated(const AVFrame& f, VADisplay va, VASurfaceID id, int w, int h) {\n'
+              '        const auto errors = NativeVideo::xErrorCount();',
+              '    bool accelerated(const AVFrame& f, VADisplay va, VASurfaceID id, int w, int h) {\n'
+              '        if (f.color_range == AVCOL_RANGE_JPEG) return false;\n'
+              '        const auto errors = NativeVideo::xErrorCount();')
+          PY
+
       - name: Install build dependencies
         run: |
           sudo apt-get -o Acquire::Retries=2 update
@@ -43,14 +99,10 @@ jobs:
           test -f "$GITHUB_WORKSPACE/qt4/include/QtCore/QObject"
           test -f "$GITHUB_WORKSPACE/qt4/include/QtCore/qglobal.h"
           grep -q '"4.8.7"' "$GITHUB_WORKSPACE/qt4/src/corelib/global/qglobal.h"
-          # Upstream QtCore/qglobal.h is only a forwarding #include; CMake reads
-          # QT_VERSION_STR literally from this file, so declare it explicitly.
           cat > "$GITHUB_WORKSPACE/qt4/include/QtCore/qglobal.h" <<'EOF'
           #define QT_VERSION_STR "4.8.7"
           #include "../../src/corelib/global/qglobal.h"
           EOF
-          # QtCore/qconfig.h forwards to a configure-generated header; synthesize
-          # the Linux x86_64 opensource config that Qt's configure would emit.
           cat > "$GITHUB_WORKSPACE/qt4/src/corelib/global/qconfig.h" <<'EOF'
           #ifndef QT_EDITION
           #  define QT_EDITION QT_EDITION_OPENSOURCE
@@ -78,9 +130,6 @@ jobs:
         run: |
           set -e
           cmake --install build/release --prefix dist/allplay-tesla
-          ls -l dist/allplay-tesla/restart_media.sh \
-                dist/allplay-tesla/inject/allplay_sched4.so \
-                dist/allplay-tesla/apps/AllPlayView/libAllPlayView.so
           tar -C dist -czf "$GITHUB_WORKSPACE/allplay-tesla-deploy.tar.gz" allplay-tesla
           sha256sum "$GITHUB_WORKSPACE/allplay-tesla-deploy.tar.gz"
 
