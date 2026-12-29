@@ -1,4 +1,4 @@
-name: Build allplay-tesla (dock bottom + full-range BT.709 fix)
+name: Build allplay-tesla (dock bottom + BT.709 + steering fix)
 
 on:
   workflow_dispatch:
@@ -26,7 +26,7 @@ jobs:
           path: qt4
           fetch-depth: 1
 
-      - name: Apply dock-bottom and full-range BT.709 patches
+      - name: Apply dock-bottom, full-range BT.709 and steering patches
         working-directory: src
         run: |
           python3 - <<'PY'
@@ -80,6 +80,55 @@ jobs:
               '    bool accelerated(const AVFrame& f, VADisplay va, VASurfaceID id, int w, int h) {\n'
               '        if (f.color_range == AVCOL_RANGE_JPEG) return false;\n'
               '        const auto errors = NativeVideo::xErrorCount();')
+          sub('src/common/steering_controls.h',
+              'void setSteeringConnected(QObject *controls, bool connected, bool promptPlaying = false,\n'
+              '                          PhoneState phone = PhoneState::None);\n',
+              'void setSteeringConnected(QObject *controls, bool connected, bool promptPlaying = false,\n'
+              '                          PhoneState phone = PhoneState::None);\n'
+              '\n'
+              '// ALLPLAY_STEERING=native leaves the wheel fully under QtCar control (USB\n'
+              '// media track/volume), while CarPlay still projects navigation.\n'
+              'bool steeringNativeMode();\n')
+
+          sub('src/common/vehicle_link.cpp',
+              '#include <chrono>\n'
+              '#include <cstdio>\n'
+              '\n'
+              'namespace allplay {\n',
+              '#include <chrono>\n'
+              '#include <cstdio>\n'
+              '#include <cstdlib>\n'
+              '#include <cstring>\n'
+              '\n'
+              'namespace allplay {\n'
+              '\n'
+              'bool steeringNativeMode() {\n'
+              '    const char *mode = std::getenv("ALLPLAY_STEERING");\n'
+              '    return mode && !std::strcmp(mode, "native");\n'
+              '}\n')
+
+          sub('src/common/vehicle_link.cpp',
+              '    const bool capture = current || (captured && projecting);\n'
+              '    speed = speed && current;\n'
+              '    if (!current) call = PhoneState::None;\n'
+              '    playing = playing && current && projecting;\n',
+              '    // ALLPLAY_STEERING=native leaves the wheel entirely under QtCar control.\n'
+              '    // Clearing ownMedia on the receiver makes the GUI restore every native\n'
+              '    // media slot, so USB track skip and media volume work as before.\n'
+              '    const bool native = steeringNativeMode();\n'
+              '    const bool capture = !native && (current || (captured && projecting));\n'
+              '    speed = speed && current;\n'
+              '    if (!current) call = PhoneState::None;\n'
+              '    // navigationAudio must never be set without ownMedia (header validation resets).\n'
+              '    playing = playing && current && projecting && !native;\n')
+
+          sub('src/plugin/qtcar_inputs.cpp',
+              '        // Recheck late QtCar bindings only while the link owns media.\n'
+              '        if (captured) setSteeringConnected(steering, true, host.promptPlaying(), host.phoneState());\n',
+              '        // Recheck late QtCar bindings only while the link owns media.\n'
+              '        // Never redirect the wheel volume to navigation prompts: the driver\n'
+              '        // expects the up/down scroll to adjust the current media volume.\n'
+              '        if (captured) setSteeringConnected(steering, true, false, host.phoneState());\n')
           PY
 
       - name: Install build dependencies
