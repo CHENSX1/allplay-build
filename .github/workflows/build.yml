@@ -1,4 +1,4 @@
-name: Build allplay-tesla (dock bottom + BT.709 + steering + hide buttons)
+name: Build allplay-tesla (dock bottom + BT.709 + steering + hide buttons + compact fullscreen)
 
 on:
   workflow_dispatch:
@@ -296,6 +296,108 @@ jobs:
               '            XFlush(v->d);\n'
               '        }\n')
           print('all v3 patches applied')
+          PY
+
+      - name: Add compact fullscreen icon for hidden controls
+        working-directory: src
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          root = Path('.')
+
+          def sub(path, old, new):
+              p = root / path
+              s = p.read_text()
+              assert s.count(old) == 1, f'anchor count={s.count(old)} in {path}:\n{old[:200]}'
+              p.write_text(s.replace(old, new, 1))
+              print('patched', path)
+
+          # 1) Compact layout constants
+          sub('src/view/settings.c',
+              '    GEAR_SIZE = 88, GEAR_MARGIN = 24, RAIL_W = 80, RAIL_STEP = 88,\n'
+              '    STRIP_H = 80, STRIP_STEP = 172\n'
+              '};\n',
+              '    GEAR_SIZE = 88, GEAR_MARGIN = 24, RAIL_W = 80, RAIL_STEP = 88,\n'
+              '    STRIP_H = 80, STRIP_STEP = 172,\n'
+              '    // Compact fullscreen button shown while the regular controls are hidden.\n'
+              '    COMPACT_CENTER_X = 32, COMPACT_CENTER_Y = 41, COMPACT_HIT = 64,\n'
+              '    COMPACT_BAR_W = 337, COMPACT_BAR_H = 88, COMPACT_MARGIN = 20,\n'
+              '    COMPACT_HALF = 20, COMPACT_ARM = 7, COMPACT_STROKE = 5\n'
+              '};\n')
+
+          # 2) Hidden controls: wide transparent bar covering the compact icon and the old settings spot
+          sub('src/view/settings.c',
+              '    if (!native) {\n'
+              '        s->bar = (SettingsBar){w - GEAR_MARGIN - GEAR_SIZE, h - GEAR_MARGIN - GEAR_SIZE,\n'
+              '                               GEAR_SIZE, GEAR_SIZE, SETTINGS_CORNER};\n'
+              '        return;\n'
+              '    }\n',
+              '    if (!native) {\n'
+              '        s->bar = (SettingsBar){w - GEAR_MARGIN - GEAR_SIZE, h - GEAR_MARGIN - GEAR_SIZE,\n'
+              '                               GEAR_SIZE, GEAR_SIZE, SETTINGS_CORNER};\n'
+              '        return;\n'
+              '    }\n'
+              '    if (s->hide_controls) {\n'
+              '        // Regular buttons are hidden. Keep one compact icon-only fullscreen\n'
+              '        // button next to the native status icons; the settings hot spot on\n'
+              '        // the right stays invisible but live.\n'
+              '        s->bar = (SettingsBar){w - COMPACT_BAR_W - COMPACT_MARGIN,\n'
+              '                               h - COMPACT_BAR_H - COMPACT_MARGIN,\n'
+              '                               COMPACT_BAR_W, COMPACT_BAR_H, SETTINGS_BELOW};\n'
+              '        return;\n'
+              '    }\n')
+
+          # 3) Hit testing for the hidden-controls layout
+          sub('src/view/settings.c',
+              '        if (!(s->layout_flags & ALLPLAY_CONTROLS)) return SETTINGS_OPEN;\n'
+              '        int offset = bar->position == SETTINGS_RAIL ? y - RAIL_STEP : x - STRIP_STEP;\n'
+              '        // Hidden controls draw nothing; only the original settings spot stays live.\n'
+              '        if (s->hide_controls) return offset >= 0 ? SETTINGS_OPEN : SETTINGS_NONE;\n'
+              '        if (offset >= -4 && offset < 4) return SETTINGS_DISABLED;\n',
+              '        if (s->hide_controls) {\n'
+              '            // Compact fullscreen icon on the left, invisible settings spot right.\n'
+              '            if (x < 2 * COMPACT_CENTER_X &&\n'
+              '                y >= COMPACT_CENTER_Y - COMPACT_HIT / 2 &&\n'
+              '                y < COMPACT_CENTER_Y + COMPACT_HIT / 2)\n'
+              '                return width_action(s->layout_flags);\n'
+              '            return x >= bar->w - RAIL_W ? SETTINGS_OPEN : SETTINGS_NONE;\n'
+              '        }\n'
+              '        if (!(s->layout_flags & ALLPLAY_CONTROLS)) return SETTINGS_OPEN;\n'
+              '        int offset = bar->position == SETTINGS_RAIL ? y - RAIL_STEP : x - STRIP_STEP;\n'
+              '        if (offset >= -4 && offset < 4) return SETTINGS_DISABLED;\n')
+
+          # 4) Draw the compact native-looking icon instead of drawing nothing
+          sub('src/view/settings.c',
+              'static void toolbar(cairo_t *c, const AllPlaySettings *s) {\n'
+              '    // Hidden controls keep their touch geometry but draw nothing.\n'
+              '    if (s->hide_controls) return;\n',
+              'static void compact_fullscreen_icon(cairo_t *c, int x, int y, bool shrink) {\n'
+              '    // Four rounded corner brackets, matching the native status bar icons.\n'
+              '    cairo_set_line_width(c, COMPACT_STROKE);\n'
+              '    for (int i = 0; i < 4; ++i) {\n'
+              '        int dx = (i & 1) ? 1 : -1, dy = (i & 2) ? 1 : -1;\n'
+              '        int r = shrink ? COMPACT_ARM : COMPACT_HALF;\n'
+              '        int end = shrink ? COMPACT_HALF : COMPACT_ARM;\n'
+              '        cairo_move_to(c, x + dx*end, y + dy*r);\n'
+              '        cairo_line_to(c, x + dx*r, y + dy*r);\n'
+              '        cairo_line_to(c, x + dx*r, y + dy*end);\n'
+              '    }\n'
+              '    cairo_stroke(c);\n'
+              '}\n'
+              '\n'
+              'static void toolbar(cairo_t *c, const AllPlaySettings *s) {\n'
+              '    // Hidden controls reduce to one icon-only fullscreen button placed with\n'
+              '    // the native status icons; the settings hot spot stays invisible.\n'
+              '    if (s->hide_controls && s->bar.position == SETTINGS_BELOW) {\n'
+              '        const SettingsAction action = width_action(s->layout_flags);\n'
+              '        color(c, action == SETTINGS_DISABLED ? 0x999999 :\n'
+              '                 (s->status_page ? INK : 0xffffff));\n'
+              '        compact_fullscreen_icon(c, COMPACT_CENTER_X, COMPACT_CENTER_Y,\n'
+              '                                action == SETTINGS_SHRINK);\n'
+              '        return;\n'
+              '    }\n')
+          print('v4 patches applied')
           PY
 
       - name: Install build dependencies
