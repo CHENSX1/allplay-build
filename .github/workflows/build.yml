@@ -1,4 +1,4 @@
-name: Build allplay-tesla (dock bottom + BT.709 + steering + hide buttons + compact fullscreen)
+name: Build allplay-tesla (dock bottom + BT.709 + steering + hide buttons + compact fullscreen + siri voice)
 
 on:
   workflow_dispatch:
@@ -398,6 +398,255 @@ jobs:
               '        return;\n'
               '    }\n')
           print('v4 patches applied')
+          PY
+
+      - name: Add Siri long-press voice gesture in native steering mode
+        working-directory: src
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          root = Path('.')
+
+          def sub(path, old, new):
+              p = root / path
+              s = p.read_text()
+              assert s.count(old) == 1, f'anchor count={s.count(old)} in {path}:\n{old[:200]}'
+              p.write_text(s.replace(old, new, 1))
+              print('patched', path)
+
+          # Native steering mode keeps media keys with QtCar, but a held voice key should
+          # still reach CarPlay Siri. The receiver tells the GUI plugin this with a new
+          # header flag; the plugin then only observes the voice button long-press.
+
+          # 1) vehicle_link.cpp: flag bit, field, publish + parse
+          sub('src/common/vehicle_link.cpp',
+              'constexpr unsigned motionBit = 1u << 7, ringingBit = 1u << 8, activeBit = 1u << 9;\n'
+              'constexpr unsigned callBits = ringingBit | activeBit;\n'
+              'constexpr unsigned controlBits = requestFix | ownMedia | navigationAudio | motionBit | callBits;\n',
+              'constexpr unsigned motionBit = 1u << 7, ringingBit = 1u << 8, activeBit = 1u << 9;\n'
+              '// Receiver -> GUI: ALLPLAY_STEERING=native is active and only the held\n'
+              '// voice key gesture (Siri) is observed; media keys stay with QtCar.\n'
+              'constexpr unsigned voiceGestureBit = 1u << 10;\n'
+              'constexpr unsigned callBits = ringingBit | activeBit;\n'
+              'constexpr unsigned controlBits = requestFix | ownMedia | navigationAudio | motionBit |\n'
+              '                                 callBits | voiceGestureBit;\n')
+
+          sub('src/common/vehicle_link.cpp',
+              '    location = captured = confirmed = prompt = false;\n',
+              '    location = captured = confirmed = prompt = voice = false;\n')
+
+          sub('src/common/vehicle_link.cpp',
+              '        captured = h.flags & ownMedia;\n'
+              '        prompt = h.flags & navigationAudio;\n',
+              '        captured = h.flags & ownMedia;\n'
+              '        prompt = h.flags & navigationAudio;\n'
+              '        voice = h.flags & voiceGestureBit;\n')
+
+          sub('src/common/vehicle_link.cpp',
+              '    const bool native = steeringNativeMode();\n'
+              '    const bool capture = !native && (current || (captured && projecting));\n'
+              '    speed = speed && current;\n',
+              '    const bool native = steeringNativeMode();\n'
+              '    const bool capture = !native && (current || (captured && projecting));\n'
+              '    // Native mode still lets a held voice key reach CarPlay Siri.\n'
+              '    const bool voiceOnly = native && current && projecting;\n'
+              '    speed = speed && current;\n')
+
+          sub('src/common/vehicle_link.cpp',
+              '    if (generation == current && gps == location && captured == capture &&\n'
+              '               status == fields && playing == prompt && motion == speed && phone == call &&\n'
+              '               t < nextAttempt) return;\n',
+              '    if (generation == current && gps == location && captured == capture &&\n'
+              '               status == fields && playing == prompt && motion == speed && phone == call &&\n'
+              '               voice == voiceOnly && t < nextAttempt) return;\n')
+
+          sub('src/common/vehicle_link.cpp',
+              '    captured = capture;\n'
+              '    prompt = playing;\n',
+              '    captured = capture;\n'
+              '    prompt = playing;\n'
+              '    voice = voiceOnly;\n')
+
+          sub('src/common/vehicle_link.cpp',
+              '    h.flags = (gps ? requestFix : 0) | (capture ? ownMedia : 0) |\n'
+              '              (playing ? navigationAudio : 0) | (speed ? motionBit : 0) | fields |\n'
+              '              (phone == PhoneState::Ringing ? ringingBit : phone == PhoneState::Active ? activeBit : 0);\n',
+              '    h.flags = (gps ? requestFix : 0) | (capture ? ownMedia : 0) |\n'
+              '              (voiceOnly ? voiceGestureBit : 0) |\n'
+              '              (playing ? navigationAudio : 0) | (speed ? motionBit : 0) | fields |\n'
+              '              (phone == PhoneState::Ringing ? ringingBit : phone == PhoneState::Active ? activeBit : 0);\n')
+
+          # 2) vehicle_link.h: accessor + member
+          sub('src/common/vehicle_link.h',
+              '    bool ownsMedia() const { return captured; }\n',
+              '    bool ownsMedia() const { return captured; }\n'
+              '    bool wantsVoiceGesture() const { return generation && voice; }\n')
+
+          sub('src/common/vehicle_link.h',
+              '    bool location = false, captured = false, confirmed = false, prompt = false;\n',
+              '    bool location = false, captured = false, confirmed = false, prompt = false;\n'
+              '    bool voice = false;\n')
+
+          # 3) steering_controls.h: voice-only entry point
+          sub('src/common/steering_controls.h',
+              'void setSteeringConnected(QObject *controls, bool connected, bool promptPlaying = false,\n'
+              '                          PhoneState phone = PhoneState::None);\n',
+              'void setSteeringConnected(QObject *controls, bool connected, bool promptPlaying = false,\n'
+              '                          PhoneState phone = PhoneState::None, bool voiceOnly = false);\n')
+
+          # 4) steering_controls.cpp: VoiceOnly state, locateManager, handle/setConnected
+          sub('src/plugin/steering_controls.cpp',
+              '    enum class State { Idle, Waiting, MediaOnly, Ready };\n'
+              '    State state = State::Idle;\n',
+              '    enum class State { Idle, Waiting, MediaOnly, VoiceOnly, Ready };\n'
+              '    State state = State::Idle;\n'
+              '    bool voiceOnly = false;\n')
+
+          sub('src/plugin/steering_controls.cpp',
+              '        case State::Ready:\n'
+              '            std::fputs("AllPlay: steering media and voice connected (tap=QtCar hold=Siri)\\n", stderr);\n'
+              '            break;\n',
+              '        case State::VoiceOnly:\n'
+              '            std::fputs("AllPlay: steering voice connected (hold=Siri, others native)\\n", stderr);\n'
+              '            break;\n'
+              '        case State::Ready:\n'
+              '            std::fputs("AllPlay: steering media and voice connected (tap=QtCar hold=Siri)\\n", stderr);\n'
+              '            break;\n')
+
+          sub('src/plugin/steering_controls.cpp',
+              '    bool captureMedia() {\n'
+              '        manager = SteeringWheelControlsManager::instance();\n'
+              '        if (!manager || manager->thread() != thread() ||\n'
+              '            !manager->inherits("SteeringWheelControlsManager")) return false;\n',
+              '    bool locateManager() {\n'
+              '        manager = SteeringWheelControlsManager::instance();\n'
+              '        return manager && manager->thread() == thread() &&\n'
+              '               manager->inherits("SteeringWheelControlsManager");\n'
+              '    }\n'
+              '\n'
+              '    bool captureMedia() {\n'
+              '        if (!locateManager()) return false;\n')
+
+          sub('src/plugin/steering_controls.cpp',
+              '    bool captureVoice() {\n'
+              '        // Voice is optional. QtCar already selects the correct physical key\n',
+              '    bool captureVoice() {\n'
+              '        if (!manager && !locateManager()) return false;\n'
+              '        // Voice is optional. QtCar already selects the correct physical key\n')
+
+          sub('src/plugin/steering_controls.cpp',
+              '    void handle(int id) {\n'
+              '        if (id == VoiceRelease) { releaseVoice(true); return; }\n',
+              '    void handle(int id) {\n'
+              '        if (voiceOnly) {\n'
+              '            // Voice-only mode: a held voice key reaches CarPlay Siri, while\n'
+              '            // the short tap and every media key stay with QtCar.\n'
+              '            if (id == VoicePress) {\n'
+              '                if (zeroMode("GUI_steeringWheelControlsMode", "Normal")) pressVoice();\n'
+              '            } else if (id == VoiceHeld) {\n'
+              '                holdVoice();\n'
+              '            } else if (id == VoiceRelease) {\n'
+              '                releaseVoice(true);\n'
+              '            }\n'
+              '            return;\n'
+              '        }\n'
+              '        if (id == VoiceRelease) { releaseVoice(true); return; }\n')
+
+          sub('src/plugin/steering_controls.cpp',
+              '        if ((state == State::Ready || state == State::MediaOnly) && id < EventCount) handle(id);\n',
+              '        if ((state == State::Ready || state == State::MediaOnly ||\n'
+              '             state == State::VoiceOnly) && id < EventCount) handle(id);\n')
+
+          sub('src/plugin/steering_controls.cpp',
+              '    void setConnected(bool active) {\n'
+              '        if (!active) {\n'
+              '            if (state == State::Idle) return;\n'
+              '            restore(true);\n'
+              '            lastAttempt.invalidate();\n'
+              '            transition(State::Idle);\n'
+              '            return;\n'
+              '        }\n',
+              '    void setConnected(bool active, bool onlyVoice) {\n'
+              '        if (onlyVoice != voiceOnly) {\n'
+              '            if (state != State::Idle) {\n'
+              '                restore(true);\n'
+              '                lastAttempt.invalidate();\n'
+              '                transition(State::Idle);\n'
+              '            }\n'
+              '            voiceOnly = onlyVoice;\n'
+              '        }\n'
+              '        if (!active) {\n'
+              '            if (state == State::Idle) return;\n'
+              '            restore(true);\n'
+              '            lastAttempt.invalidate();\n'
+              '            transition(State::Idle);\n'
+              '            return;\n'
+              '        }\n'
+              '        if (voiceOnly) {\n'
+              '            // Native media mode: observe only the long press on the voice key.\n'
+              '            if (state == State::VoiceOnly && voice && buttons[Voice]) return;\n'
+              '            if (state != State::Idle && state != State::VoiceOnly) {\n'
+              '                restore(true);\n'
+              '                transition(State::Idle);\n'
+              '            }\n'
+              '            if (lastAttempt.isValid() && lastAttempt.elapsed() < 1000) return;\n'
+              '            lastAttempt.start();\n'
+              '            if (!captureVoice()) {\n'
+              '                restore(false);\n'
+              '                transition(State::Waiting);\n'
+              '                return;\n'
+              '            }\n'
+              '            transition(State::VoiceOnly);\n'
+              '            return;\n'
+              '        }\n')
+
+          sub('src/plugin/steering_controls.cpp',
+              'void setSteeringConnected(QObject *controls, bool connected, bool promptPlaying, PhoneState phone) {\n'
+              '    if (!controls) return;\n'
+              '    auto *wheel = static_cast<SteeringControls *>(controls);\n'
+              '    wheel->setConnected(connected);\n',
+              'void setSteeringConnected(QObject *controls, bool connected, bool promptPlaying, PhoneState phone,\n'
+              '                          bool voiceOnly) {\n'
+              '    if (!controls) return;\n'
+              '    auto *wheel = static_cast<SteeringControls *>(controls);\n'
+              '    wheel->setConnected(connected, voiceOnly);\n')
+
+          # 5) qtcar_inputs.cpp: attach steering in voice-only mode too
+          sub('src/plugin/qtcar_inputs.cpp',
+              '    uint64_t session = 0;\n'
+              '    bool captured = false;\n',
+              '    uint64_t session = 0;\n'
+              '    bool captured = false;\n'
+              '    bool voiceOnly = false;\n')
+
+          sub('src/plugin/qtcar_inputs.cpp',
+              '        if (session != host.session() || captured != host.ownsMedia()) {\n'
+              '            if (captured) setSteeringConnected(steering, false);\n'
+              '            session = host.session();\n'
+              '            captured = host.ownsMedia();\n'
+              '        }\n'
+              '        // Recheck late QtCar bindings only while the link owns media.\n'
+              '        // Never redirect the wheel volume to navigation prompts: the driver\n'
+              '        // expects the up/down scroll to adjust the current media volume.\n'
+              '        if (captured) setSteeringConnected(steering, true, false, host.phoneState());\n',
+              '        const bool owns = host.ownsMedia();\n'
+              '        const bool onlyVoice = !owns && host.wantsVoiceGesture();\n'
+              '        const bool attach = owns || onlyVoice;\n'
+              '        if (session != host.session() || captured != attach || voiceOnly != onlyVoice) {\n'
+              '            if (captured) setSteeringConnected(steering, false);\n'
+              '            session = host.session();\n'
+              '            captured = attach;\n'
+              '            voiceOnly = onlyVoice;\n'
+              '        }\n'
+              '        // Recheck late QtCar bindings while the link owns media, or while\n'
+              '        // ALLPLAY_STEERING=native only forwards a held voice key to Siri.\n'
+              '        // Never redirect the wheel volume to navigation prompts: the driver\n'
+              '        // expects the up/down scroll to adjust the current media volume.\n'
+              '        if (captured)\n'
+              '            setSteeringConnected(steering, true, false, host.phoneState(), voiceOnly);\n')
+
+          print('v5 native voice patches applied')
           PY
 
       - name: Install build dependencies
