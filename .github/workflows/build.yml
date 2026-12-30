@@ -1,4 +1,4 @@
-name: Build allplay-tesla (dock bottom + BT.709 + steering + hide buttons + compact fullscreen + siri voice)
+name: Build allplay-tesla (v6 dock-embedded buttons + recoverable hide + 90% settings)
 
 on:
   workflow_dispatch:
@@ -131,7 +131,7 @@ jobs:
               '        if (captured) setSteeringConnected(steering, true, false, host.phoneState());\n')
           PY
 
-      - name: Add hide fullscreen/settings buttons option
+      - name: Dock-embedded buttons, recoverable hide switch and 90% settings page
         working-directory: src
         run: |
           python3 - <<'PY'
@@ -142,18 +142,30 @@ jobs:
           def sub(path, old, new):
               p = root / path
               s = p.read_text()
-              assert s.count(old) == 1, f'anchor count={s.count(old)} in {path}:\n{old[:160]}'
+              assert s.count(old) == 1, f'anchor count={s.count(old)} in {path}:\n{old[:240]}'
               p.write_text(s.replace(old, new, 1))
               print('patched', path)
 
-          # 1) layout protocol atom + preference reader
+          # ---------------------------------------------------------------------------
+          # v6: adopt the reference dock design.
+          #   - fullscreen at 26% and settings at 74% of the bottom dock blank areas,
+          #     each with a 128 px (center +/-64) hit target;
+          #   - the hide option stays usable: hidden buttons are not drawn, but the
+          #     settings hot spot at 74% remains tappable to reopen settings and undo it;
+          #   - the settings page is scaled to 90% and titled "CarPlay 设置".
+          # The X atom uses a new name so the stale _ALLPLAY_HIDE_CONTROLS_V1 value from
+          # the previous build cannot hide the buttons on first launch.
+          # ---------------------------------------------------------------------------
+
+          # 1) layout_protocol.h: new preference atom
           sub('src/common/layout_protocol.h',
               '#define ALLPLAY_GEOFENCE_ATOM "_ALLPLAY_GEOFENCE_V1" // [enabled]\n',
               '#define ALLPLAY_GEOFENCE_ATOM "_ALLPLAY_GEOFENCE_V1" // [enabled]\n'
-              '// Viewer-owned preference. One hides the dock\'s fullscreen and settings\n'
-              '// buttons; tapping the original settings spot still opens the settings page.\n'
-              '#define ALLPLAY_HIDE_CONTROLS_ATOM "_ALLPLAY_HIDE_CONTROLS_V1" // [hidden]\n')
+              '// Viewer-owned preference. One hides the dock fullscreen and settings\n'
+              '// buttons; the empty dock area at 74% still opens the settings page.\n'
+              '#define ALLPLAY_HIDE_TOOLBAR_ATOM "_ALLPLAY_HIDE_TOOLBAR_V1" // [hidden]\n')
 
+          # 2) layout_preferences.h: reader
           sub('src/common/layout_preferences.h',
               'static inline bool allplay_read_geofence(Display *d, Atom atom) {\n'
               '    unsigned long enabled = 0;\n'
@@ -164,23 +176,47 @@ jobs:
               '    return allplay_read_cardinals(d, atom, &enabled, 1) && enabled == 1;\n'
               '}\n'
               '\n'
-              'static inline bool allplay_read_hide_controls(Display *d, Atom atom) {\n'
+              'static inline bool allplay_read_hide_toolbar(Display *d, Atom atom) {\n'
               '    unsigned long hidden = 0;\n'
               '    return allplay_read_cardinals(d, atom, &hidden, 1) && hidden == 1;\n'
               '}\n')
 
-          # 2) settings state / action
+          # 3) settings.h: dock layout position, action and state flag
+          sub('src/view/settings.h',
+              '    enum { SETTINGS_CORNER, SETTINGS_RAIL, SETTINGS_BELOW } position;\n',
+              '    enum { SETTINGS_CORNER, SETTINGS_RAIL, SETTINGS_BELOW, SETTINGS_DOCK } position;\n')
           sub('src/view/settings.h',
               '    SETTINGS_AUTO_RESTORE, SETTINGS_GEOFENCE, SETTINGS_DELAY_DECREASE, SETTINGS_DELAY_INCREASE,\n'
               '    SETTINGS_SCROLL,\n',
               '    SETTINGS_AUTO_RESTORE, SETTINGS_GEOFENCE, SETTINGS_DELAY_DECREASE, SETTINGS_DELAY_INCREASE,\n'
-              '    SETTINGS_HIDE_CONTROLS,\n'
+              '    SETTINGS_HIDE_TOOLBAR,\n'
               '    SETTINGS_SCROLL,\n')
           sub('src/view/settings.h',
               '    bool fixed_size, auto_restore, geofence;\n',
-              '    bool fixed_size, auto_restore, geofence, hide_controls;\n')
+              '    bool fixed_size, auto_restore, geofence, hide_toolbar;\n')
 
-          # 3) settings page: extra row
+          # 4) settings.c constants and 90% page scale
+          sub('src/view/settings.c',
+              '    STRIP_H = 80, STRIP_STEP = 172\n'
+              '};\n',
+              '    STRIP_H = 80, STRIP_STEP = 172,\n'
+              '    // Dock-embedded controls: left/right blank areas of the bottom dock.\n'
+              '    DOCK_LEFT_PERCENT = 26, DOCK_RIGHT_PERCENT = 74,\n'
+              '    DOCK_HIT = 64, DOCK_ROW_H = 100\n'
+              '};\n')
+          sub('src/view/settings.c',
+              'static double page_scale(int w, int h) {\n'
+              '    double scale = w < PAGE_W ? (double)w / PAGE_W : 1;\n'
+              '    return h < PAGE_H * scale ? (double)h / PAGE_H : scale;\n'
+              '}\n',
+              'static double page_scale(int w, int h) {\n'
+              '    double scale = w < PAGE_W ? (double)w / PAGE_W : 1;\n'
+              '    if (h < PAGE_H * scale) scale = (double)h / PAGE_H;\n'
+              '    // Settings page uses 90% of the fitted layout on every control.\n'
+              '    return scale * 0.90;\n'
+              '}\n')
+
+          # 5) settings.c: advanced page gets the hide-toolbar row
           sub('src/view/settings.c',
               '    return ADVANCED_ROW_H * (s->native ? 6 : 2) + hotspot_info_height(s);\n',
               '    return ADVANCED_ROW_H * (s->native ? 7 : 2) + hotspot_info_height(s);\n')
@@ -189,20 +225,87 @@ jobs:
               '    return SETTINGS_DISABLED;\n'
               '}\n',
               '    if (y < 6 * ADVANCED_ROW_H) return SETTINGS_GEOFENCE;\n'
-              '    if (y < 7 * ADVANCED_ROW_H) return SETTINGS_HIDE_CONTROLS;\n'
+              '    if (y < 7 * ADVANCED_ROW_H) return SETTINGS_HIDE_TOOLBAR;\n'
               '    return SETTINGS_DISABLED;\n'
               '}\n')
+
+          # 6) settings.c: placement, hit testing and drawing for the dock layout
           sub('src/view/settings.c',
-              '        if (!(s->layout_flags & ALLPLAY_CONTROLS)) return SETTINGS_OPEN;\n'
-              '        int offset = bar->position == SETTINGS_RAIL ? y - RAIL_STEP : x - STRIP_STEP;\n'
-              '        if (offset >= -4 && offset < 4) return SETTINGS_DISABLED;\n'
-              '        return offset < 0 ? width_action(s->layout_flags) : SETTINGS_OPEN;\n',
-              '        if (!(s->layout_flags & ALLPLAY_CONTROLS)) return SETTINGS_OPEN;\n'
-              '        int offset = bar->position == SETTINGS_RAIL ? y - RAIL_STEP : x - STRIP_STEP;\n'
-              '        // Hidden controls draw nothing; only the original settings spot stays live.\n'
-              '        if (s->hide_controls) return offset >= 0 ? SETTINGS_OPEN : SETTINGS_NONE;\n'
-              '        if (offset >= -4 && offset < 4) return SETTINGS_DISABLED;\n'
-              '        return offset < 0 ? width_action(s->layout_flags) : SETTINGS_OPEN;\n')
+              '    const int count = (s->layout_flags & ALLPLAY_CONTROLS) ? 2 : 1;\n'
+              '    int below = h - video_y - video_h;\n'
+              '    if (below >= STRIP_H + 16) {\n'
+              '        // The 1180x1020 right window has 178 spare rows below a 16:9 image.\n'
+              '        s->bar = (SettingsBar){(w - count * STRIP_STEP) / 2, h - (below + STRIP_H) / 2,\n'
+              '                               count * STRIP_STEP, STRIP_H, SETTINGS_BELOW};\n'
+              '    } else {\n'
+              '        // At 1920x1080 the gap between the last recent app and Home is\n'
+              '        // y=694..1005 on the left dock. Prefer a side margin when available.\n'
+              '        int cx = video_x >= RAIL_W + 16 ? video_x / 2 : video_x + (58 * video_h + 540) / 1080;\n'
+              '        int cy = video_y + (840 * video_h + 540) / 1080;\n'
+              '        int x = cx - RAIL_W / 2, y = cy - count * RAIL_STEP / 2;\n'
+              '        s->bar = (SettingsBar){x < 0 ? 0 : x, y < 0 ? 0 : y,\n'
+              '                               RAIL_W, count * RAIL_STEP, SETTINGS_RAIL};\n'
+              '    }\n',
+              '    // Buttons sit in the empty left/right areas of the bottom CarPlay dock.\n'
+              '    (void)video_x;\n'
+              '    (void)video_y;\n'
+              '    (void)video_h;\n'
+              '    int row = h < DOCK_ROW_H ? h : DOCK_ROW_H;\n'
+              '    s->bar = (SettingsBar){0, h - row, w, row, SETTINGS_DOCK};\n')
+
+          sub('src/view/settings.c',
+              '        if (bar->position == SETTINGS_CORNER) {\n'
+              '            const int r = GEAR_SIZE / 2;\n'
+              '            return (x-r)*(x-r) + (y-r)*(y-r) <= r*r ? SETTINGS_OPEN : SETTINGS_NONE;\n'
+              '        }\n',
+              '        if (bar->position == SETTINGS_CORNER) {\n'
+              '            const int r = GEAR_SIZE / 2;\n'
+              '            return (x-r)*(x-r) + (y-r)*(y-r) <= r*r ? SETTINGS_OPEN : SETTINGS_NONE;\n'
+              '        }\n'
+              '        if (bar->position == SETTINGS_DOCK) {\n'
+              '            const int left = bar->w * DOCK_LEFT_PERCENT / 100;\n'
+              '            const int right = bar->w * DOCK_RIGHT_PERCENT / 100;\n'
+              '            const int cy = bar->h / 2;\n'
+              '            if (y < cy - DOCK_HIT || y >= cy + DOCK_HIT) return SETTINGS_NONE;\n'
+              '            // Settings stays live even while the buttons are hidden.\n'
+              '            if (x >= right - DOCK_HIT && x < right + DOCK_HIT) return SETTINGS_OPEN;\n'
+              '            if (!s->hide_toolbar && (s->layout_flags & ALLPLAY_CONTROLS) &&\n'
+              '                x >= left - DOCK_HIT && x < left + DOCK_HIT)\n'
+              '                return width_action(s->layout_flags);\n'
+              '            return SETTINGS_NONE;\n'
+              '        }\n')
+
+          sub('src/view/settings.c',
+              'static void toolbar(cairo_t *c, const AllPlaySettings *s) {\n'
+              '    const SettingsBar bar = s->bar;\n'
+              '    const unsigned ink = s->status_page ? INK : 0xffffff;\n'
+              '    int w = bar.w, h = bar.h;\n'
+              '    if (bar.position == SETTINGS_CORNER) {\n',
+              'static void toolbar(cairo_t *c, const AllPlaySettings *s) {\n'
+              '    const SettingsBar bar = s->bar;\n'
+              '    const unsigned ink = s->status_page ? INK : 0xffffff;\n'
+              '    int w = bar.w, h = bar.h;\n'
+              '    if (bar.position == SETTINGS_DOCK) {\n'
+              '        // Hidden buttons draw nothing; the 74% settings hot spot stays live.\n'
+              '        if (s->hide_toolbar) return;\n'
+              '        const bool controls = s->layout_flags & ALLPLAY_CONTROLS;\n'
+              '        const SettingsAction action = width_action(s->layout_flags);\n'
+              '        int cy = h / 2;\n'
+              '        if (controls) {\n'
+              '            int cx = w * DOCK_LEFT_PERCENT / 100;\n'
+              '            color(c, action == SETTINGS_DISABLED ? 0x999999 : ink);\n'
+              '            width_icon(c, cx, cy - 13, action == SETTINGS_SHRINK);\n'
+              '            carplay_label(c, action == SETTINGS_SHRINK ? "收窄" : "全屏", cx, cy + 19, 19, true);\n'
+              '        }\n'
+              '        int cx = w * DOCK_RIGHT_PERCENT / 100;\n'
+              '        color(c, ink);\n'
+              '        gear_icon(c, cx, cy - 13, .78);\n'
+              '        carplay_label(c, "设置", cx, cy + 19, 19, true);\n'
+              '        return;\n'
+              '    }\n'
+              '    if (bar.position == SETTINGS_CORNER) {\n')
+
+          # 7) settings.c: toggle action
           sub('src/view/settings.c',
               '    case SETTINGS_FIXED_SIZE:\n'
               '    case SETTINGS_AUTO_RESTORE:\n'
@@ -213,25 +316,18 @@ jobs:
               '        if (action == SETTINGS_AUTO_RESTORE) s->auto_restore = !s->auto_restore;\n',
               '    case SETTINGS_FIXED_SIZE:\n'
               '    case SETTINGS_AUTO_RESTORE:\n'
-              '    case SETTINGS_HIDE_CONTROLS:\n'
+              '    case SETTINGS_HIDE_TOOLBAR:\n'
               '    case SETTINGS_DELAY_DECREASE:\n'
               '    case SETTINGS_DELAY_INCREASE:\n'
               '        if (!s->native || !s->open || searching(s) || s->confirm_id[0]) break;\n'
               '        if (action == SETTINGS_FIXED_SIZE) s->fixed_size = !s->fixed_size;\n'
               '        if (action == SETTINGS_AUTO_RESTORE) s->auto_restore = !s->auto_restore;\n'
-              '        if (action == SETTINGS_HIDE_CONTROLS) s->hide_controls = !s->hide_controls;\n')
+              '        if (action == SETTINGS_HIDE_TOOLBAR) s->hide_toolbar = !s->hide_toolbar;\n')
 
-          # 4) drawing
+          # 8) settings.c: draw the hide row and append it below the geofence row
           sub('src/view/settings.c',
-              'static void toolbar(cairo_t *c, const AllPlaySettings *s) {\n'
-              '    const SettingsBar bar = s->bar;\n',
-              'static void toolbar(cairo_t *c, const AllPlaySettings *s) {\n'
-              '    // Hidden controls keep their touch geometry but draw nothing.\n'
-              '    if (s->hide_controls) return;\n'
-              '    const SettingsBar bar = s->bar;\n')
-          sub('src/view/settings.c',
-              'static void draw_fixed_size(cairo_t *c, const AllPlaySettings *s, int y) {\n',
-              'static void draw_hide_controls(cairo_t *c, const AllPlaySettings *s, int y) {\n'
+              'static void draw_geofence(cairo_t *c, const AllPlaySettings *s, int y) {\n',
+              'static void draw_hide_toolbar(cairo_t *c, const AllPlaySettings *s, int y) {\n'
               '    begin_advanced_icon(c, y);\n'
               '    carplay_rounded(c, 0, -4, 44, 28, 6);\n'
               '    cairo_stroke(c);\n'
@@ -240,41 +336,46 @@ jobs:
               '    cairo_stroke(c);\n'
               '    cairo_restore(c);\n'
               '    label(c, "隐藏全屏/设置按钮", 188, y - 13, 30, true, INK);\n'
-              '    label(c, "隐藏 Dock 栏上的全屏与设置按钮（原设置位置仍可点开）", 188, y + 18, 21, false, SECONDARY);\n'
-              '    draw_switch(c, y, s->hide_controls);\n'
+              '    label(c, "隐藏 Dock 上的两个按钮，点 Dock 右侧空白处仍可打开设置", 188, y + 18, 21, false, SECONDARY);\n'
+              '    draw_switch(c, y, s->hide_toolbar);\n'
               '}\n'
               '\n'
-              'static void draw_fixed_size(cairo_t *c, const AllPlaySettings *s, int y) {\n')
+              'static void draw_geofence(cairo_t *c, const AllPlaySettings *s, int y) {\n')
           sub('src/view/settings.c',
+              '    top += ADVANCED_ROW_H;\n'
+              '    divider(c, top);\n'
               '    draw_geofence(c, s, top + ADVANCED_ROW_H/2);\n'
-              '}\n'
-              '\n'
-              'static void devices(cairo_t *c, const AllPlaySettings *s) {\n',
+              '}\n',
+              '    top += ADVANCED_ROW_H;\n'
+              '    divider(c, top);\n'
               '    draw_geofence(c, s, top + ADVANCED_ROW_H/2);\n'
               '    top += ADVANCED_ROW_H;\n'
               '    divider(c, top);\n'
-              '    draw_hide_controls(c, s, top + ADVANCED_ROW_H/2);\n'
-              '}\n'
-              '\n'
-              'static void devices(cairo_t *c, const AllPlaySettings *s) {\n')
+              '    draw_hide_toolbar(c, s, top + ADVANCED_ROW_H/2);\n'
+              '}\n')
 
-          # 5) viewer state: read + persist the preference
+          # 9) settings.c: page title follows our app name
+          sub('src/view/settings.c',
+              '    label(c, "AllPlay 设置", 146, BACK_Y, 38, true, INK);\n',
+              '    label(c, "CarPlay 设置", 146, BACK_Y, 38, true, INK);\n')
+
+          # 10) carplay_view.c: load, persist and save the hide-toolbar preference
           sub('src/view/carplay_view.c',
               '    Atom layout_atom, request_atom, touch_atom, restore_atom, fixed_size_atom, geofence_atom;\n',
               '    Atom layout_atom, request_atom, touch_atom, restore_atom, fixed_size_atom, geofence_atom;\n'
-              '    Atom hide_controls_atom;\n')
+              '    Atom hide_toolbar_atom;\n')
           sub('src/view/carplay_view.c',
               '        v.geofence_atom = XInternAtom(d, ALLPLAY_GEOFENCE_ATOM, False);\n'
               '        v.settings.geofence = allplay_read_geofence(d, v.geofence_atom);\n',
               '        v.geofence_atom = XInternAtom(d, ALLPLAY_GEOFENCE_ATOM, False);\n'
               '        v.settings.geofence = allplay_read_geofence(d, v.geofence_atom);\n'
-              '        v.hide_controls_atom = XInternAtom(d, ALLPLAY_HIDE_CONTROLS_ATOM, False);\n'
-              '        v.settings.hide_controls = allplay_read_hide_controls(d, v.hide_controls_atom);\n')
+              '        v.hide_toolbar_atom = XInternAtom(d, ALLPLAY_HIDE_TOOLBAR_ATOM, False);\n'
+              '        v.settings.hide_toolbar = allplay_read_hide_toolbar(d, v.hide_toolbar_atom);\n')
           sub('src/view/carplay_view.c',
               '        const bool geofence = v->settings.geofence;\n'
               '        settings_activate(&v->settings, hit);\n',
               '        const bool geofence = v->settings.geofence;\n'
-              '        const bool hide_controls = v->settings.hide_controls;\n'
+              '        const bool hide_toolbar = v->settings.hide_toolbar;\n'
               '        settings_activate(&v->settings, hit);\n')
           sub('src/view/carplay_view.c',
               '        if (v->geofence_atom && geofence != v->settings.geofence) {\n'
@@ -289,115 +390,14 @@ jobs:
               '                            32, PropModeReplace, (const unsigned char *)&value, 1);\n'
               '            XFlush(v->d);\n'
               '        }\n'
-              '        if (v->hide_controls_atom && hide_controls != v->settings.hide_controls) {\n'
-              '            const unsigned long value = v->settings.hide_controls;\n'
-              '            XChangeProperty(v->d, DefaultRootWindow(v->d), v->hide_controls_atom, XA_CARDINAL,\n'
+              '        if (v->hide_toolbar_atom && hide_toolbar != v->settings.hide_toolbar) {\n'
+              '            const unsigned long value = v->settings.hide_toolbar;\n'
+              '            XChangeProperty(v->d, DefaultRootWindow(v->d), v->hide_toolbar_atom, XA_CARDINAL,\n'
               '                            32, PropModeReplace, (const unsigned char *)&value, 1);\n'
               '            XFlush(v->d);\n'
               '        }\n')
-          print('all v3 patches applied')
-          PY
 
-      - name: Add compact fullscreen icon for hidden controls
-        working-directory: src
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-
-          root = Path('.')
-
-          def sub(path, old, new):
-              p = root / path
-              s = p.read_text()
-              assert s.count(old) == 1, f'anchor count={s.count(old)} in {path}:\n{old[:200]}'
-              p.write_text(s.replace(old, new, 1))
-              print('patched', path)
-
-          # 1) Compact layout constants
-          sub('src/view/settings.c',
-              '    GEAR_SIZE = 88, GEAR_MARGIN = 24, RAIL_W = 80, RAIL_STEP = 88,\n'
-              '    STRIP_H = 80, STRIP_STEP = 172\n'
-              '};\n',
-              '    GEAR_SIZE = 88, GEAR_MARGIN = 24, RAIL_W = 80, RAIL_STEP = 88,\n'
-              '    STRIP_H = 80, STRIP_STEP = 172,\n'
-              '    // Compact fullscreen button shown while the regular controls are hidden.\n'
-              '    COMPACT_CENTER_X = 32, COMPACT_CENTER_Y = 41, COMPACT_HIT = 64,\n'
-              '    COMPACT_BAR_W = 337, COMPACT_BAR_H = 88, COMPACT_MARGIN = 20,\n'
-              '    COMPACT_HALF = 20, COMPACT_ARM = 7, COMPACT_STROKE = 5\n'
-              '};\n')
-
-          # 2) Hidden controls: wide transparent bar covering the compact icon and the old settings spot
-          sub('src/view/settings.c',
-              '    if (!native) {\n'
-              '        s->bar = (SettingsBar){w - GEAR_MARGIN - GEAR_SIZE, h - GEAR_MARGIN - GEAR_SIZE,\n'
-              '                               GEAR_SIZE, GEAR_SIZE, SETTINGS_CORNER};\n'
-              '        return;\n'
-              '    }\n',
-              '    if (!native) {\n'
-              '        s->bar = (SettingsBar){w - GEAR_MARGIN - GEAR_SIZE, h - GEAR_MARGIN - GEAR_SIZE,\n'
-              '                               GEAR_SIZE, GEAR_SIZE, SETTINGS_CORNER};\n'
-              '        return;\n'
-              '    }\n'
-              '    if (s->hide_controls) {\n'
-              '        // Regular buttons are hidden. Keep one compact icon-only fullscreen\n'
-              '        // button next to the native status icons; the settings hot spot on\n'
-              '        // the right stays invisible but live.\n'
-              '        s->bar = (SettingsBar){w - COMPACT_BAR_W - COMPACT_MARGIN,\n'
-              '                               h - COMPACT_BAR_H - COMPACT_MARGIN,\n'
-              '                               COMPACT_BAR_W, COMPACT_BAR_H, SETTINGS_BELOW};\n'
-              '        return;\n'
-              '    }\n')
-
-          # 3) Hit testing for the hidden-controls layout
-          sub('src/view/settings.c',
-              '        if (!(s->layout_flags & ALLPLAY_CONTROLS)) return SETTINGS_OPEN;\n'
-              '        int offset = bar->position == SETTINGS_RAIL ? y - RAIL_STEP : x - STRIP_STEP;\n'
-              '        // Hidden controls draw nothing; only the original settings spot stays live.\n'
-              '        if (s->hide_controls) return offset >= 0 ? SETTINGS_OPEN : SETTINGS_NONE;\n'
-              '        if (offset >= -4 && offset < 4) return SETTINGS_DISABLED;\n',
-              '        if (s->hide_controls) {\n'
-              '            // Compact fullscreen icon on the left, invisible settings spot right.\n'
-              '            if (x < 2 * COMPACT_CENTER_X &&\n'
-              '                y >= COMPACT_CENTER_Y - COMPACT_HIT / 2 &&\n'
-              '                y < COMPACT_CENTER_Y + COMPACT_HIT / 2)\n'
-              '                return width_action(s->layout_flags);\n'
-              '            return x >= bar->w - RAIL_W ? SETTINGS_OPEN : SETTINGS_NONE;\n'
-              '        }\n'
-              '        if (!(s->layout_flags & ALLPLAY_CONTROLS)) return SETTINGS_OPEN;\n'
-              '        int offset = bar->position == SETTINGS_RAIL ? y - RAIL_STEP : x - STRIP_STEP;\n'
-              '        if (offset >= -4 && offset < 4) return SETTINGS_DISABLED;\n')
-
-          # 4) Draw the compact native-looking icon instead of drawing nothing
-          sub('src/view/settings.c',
-              'static void toolbar(cairo_t *c, const AllPlaySettings *s) {\n'
-              '    // Hidden controls keep their touch geometry but draw nothing.\n'
-              '    if (s->hide_controls) return;\n',
-              'static void compact_fullscreen_icon(cairo_t *c, int x, int y, bool shrink) {\n'
-              '    // Four rounded corner brackets, matching the native status bar icons.\n'
-              '    cairo_set_line_width(c, COMPACT_STROKE);\n'
-              '    for (int i = 0; i < 4; ++i) {\n'
-              '        int dx = (i & 1) ? 1 : -1, dy = (i & 2) ? 1 : -1;\n'
-              '        int r = shrink ? COMPACT_ARM : COMPACT_HALF;\n'
-              '        int end = shrink ? COMPACT_HALF : COMPACT_ARM;\n'
-              '        cairo_move_to(c, x + dx*end, y + dy*r);\n'
-              '        cairo_line_to(c, x + dx*r, y + dy*r);\n'
-              '        cairo_line_to(c, x + dx*r, y + dy*end);\n'
-              '    }\n'
-              '    cairo_stroke(c);\n'
-              '}\n'
-              '\n'
-              'static void toolbar(cairo_t *c, const AllPlaySettings *s) {\n'
-              '    // Hidden controls reduce to one icon-only fullscreen button placed with\n'
-              '    // the native status icons; the settings hot spot stays invisible.\n'
-              '    if (s->hide_controls && s->bar.position == SETTINGS_BELOW) {\n'
-              '        const SettingsAction action = width_action(s->layout_flags);\n'
-              '        color(c, action == SETTINGS_DISABLED ? 0x999999 :\n'
-              '                 (s->status_page ? INK : 0xffffff));\n'
-              '        compact_fullscreen_icon(c, COMPACT_CENTER_X, COMPACT_CENTER_Y,\n'
-              '                                action == SETTINGS_SHRINK);\n'
-              '        return;\n'
-              '    }\n')
-          print('v4 patches applied')
+          print('v6 dock-embedded buttons + recoverable hide + 90% settings patches applied')
           PY
 
       - name: Add Siri long-press voice gesture in native steering mode
