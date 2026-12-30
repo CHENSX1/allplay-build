@@ -1,4 +1,4 @@
-name: Build allplay-tesla (v9 v8 layout + boot switches from prefs + supervisor in tarball)
+name: Build allplay-tesla (v10 v9 + waiting pages in the narrow pane)
 
 on:
   workflow_dispatch:
@@ -1536,6 +1536,37 @@ jobs:
           assert s.count(old) == 1, f'anchor count={s.count(old)}'
           p.write_text(s.replace(old, new, 1), encoding='utf-8')
           print('patched', p)
+          PY
+
+      - name: v10 draw waiting pages in the narrow pane
+        working-directory: src
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def sub(path, old, new):
+              p = Path(path)
+              s = p.read_text(encoding='utf-8')
+              assert s.count(old) == 1, f'anchor count={s.count(old)} in {path}:\n{old[:200]}'
+              p.write_text(s.replace(old, new, 1), encoding='utf-8')
+              print('patched', path)
+
+          # Waiting/connecting/error pages are rendered into the full 1920x1080
+          # canvas. While the car window is the 1180-wide pane they must travel
+          # as split frames and be laid out inside the 1180x992 visible area,
+          # otherwise the viewer fits the whole 1920x1080 canvas (letterboxed).
+          sub('src/receiver/receiver.cpp',
+              '                        if (!canvas.render(page, pic.frame.get(), split, flags)) {\n',
+              '                        const bool pageSplit = page == Page::Video ? split : areas.requested;\n'
+              '                        if (!canvas.render(page, pic.frame.get(), pageSplit, flags)) {\n')
+          sub('src/receiver/receiver.cpp',
+              '            statusPage(c, page, width/2, height/2);\n',
+              '            statusPage(c, page, split ? CARPLAY_NARROW / 2 : width / 2,\n'
+              '                       split ? CARPLAY_HEIGHT / 2 : height / 2);\n')
+          sub('src/view/carplay_view.c',
+              '                incoming_status = raw_timing && w == (WIDE | CARPLAY_STATUS_FRAME);\n',
+              '                incoming_status = raw_timing &&\n'
+              '                    (w & ~(uint32_t)CARPLAY_SPLIT_FRAME) == (WIDE | CARPLAY_STATUS_FRAME);\n')
           PY
 
       - name: Install build dependencies
