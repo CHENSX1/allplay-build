@@ -1,4 +1,4 @@
-name: Build allplay-tesla (v6 dock-embedded buttons + recoverable hide + 90% settings)
+name: Build allplay-tesla (v7 v6 + dock speed readout)
 
 on:
   workflow_dispatch:
@@ -398,6 +398,162 @@ jobs:
               '        }\n')
 
           print('v6 dock-embedded buttons + recoverable hide + 90% settings patches applied')
+          PY
+
+      - name: Dock speed readout (km/h) from VAPI_vehicleSpeed
+        working-directory: src
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          root = Path('.')
+
+          def sub(path, old, new):
+              p = root / path
+              s = p.read_text()
+              assert s.count(old) == 1, f'anchor count={s.count(old)} in {path}:\n{old[:240]}'
+              p.write_text(s.replace(old, new, 1))
+              print('patched', path)
+
+          # ---------------------------------------------------------------------------
+          # v7: dock speed readout (km/h).
+          #
+          # Data path (both processes run as root on the same /tmp):
+          #   QtCar plugin (libAllPlayView.so) -- QtCarInputs 50 ms timer
+          #       reads VAPI_vehicleSpeed (mph, valid at 0, no CAN frame needed)
+          #       -> writes /tmp/allplay-tesla/speed ("<kmh>\n", -1 when unknown)
+          #   carplay-view -- speed_tick() polls that file every 250 ms
+          #       -> stores the value in AllPlaySettings.speed_kmh
+          #       -> rebuilds the toolbar overlay and re-presents only when it changed
+          #   settings.c toolbar(): draws "<n> km/h" centered in the Dock blank area,
+          #       between the 26% fullscreen and 74% settings buttons; stays visible
+          #       when the buttons are hidden by the hide-toolbar switch.
+          #
+          # libAllPlayView.so is built with the CarPlay app name directly now (the
+          # "AllPlay" string used to be patched in the binary by hand); OTA installs
+          # no longer depend on an old restore copy for the plugin.
+          # ---------------------------------------------------------------------------
+
+          # 1) source-level app name (was a binary patch at the old libAllPlayView inode)
+          sub('src/plugin/layout_controller.cpp',
+              '    const QString name = QString::fromAscii("AllPlay");\n',
+              '    // Must match app.conf name="CarPlay" (was patched in the binary before).\n'
+              '    const QString name = QString::fromAscii("CarPlay");\n')
+
+          # 2) settings.h: speed field
+          sub('src/view/settings.h',
+              '    bool fixed_size, auto_restore, geofence, hide_toolbar;\n',
+              '    bool fixed_size, auto_restore, geofence, hide_toolbar;\n'
+              '    int speed_kmh; // dock speed readout in km/h, negative when unknown\n')
+
+          # 3) settings.c: draw the speed in the dock center (visible even with buttons hidden)
+          sub('src/view/settings.c',
+              '    if (bar.position == SETTINGS_DOCK) {\n'
+              '        // Hidden buttons draw nothing; the 74% settings hot spot stays live.\n'
+              '        if (s->hide_toolbar) return;\n',
+              '    if (bar.position == SETTINGS_DOCK) {\n'
+              '        if (s->speed_kmh >= 0) {\n'
+              '            char speed[24];\n'
+              '            snprintf(speed, sizeof speed, "%d km/h", s->speed_kmh);\n'
+              '            color(c, ink);\n'
+              '            carplay_label(c, speed, w / 2, h / 2, 24, true);\n'
+              '        }\n'
+              '        // Hidden buttons draw nothing; the 74% settings hot spot stays live.\n'
+              '        if (s->hide_toolbar) return;\n')
+
+          # 4) carplay_view.c: View fields
+          sub('src/view/carplay_view.c',
+              '    int64_t next_ota_read;\n'
+              '    unsigned long ota_report[3];\n',
+              '    int64_t next_ota_read;\n'
+              '    unsigned long ota_report[3];\n'
+              '    int speed_kmh;\n'
+              '    int64_t next_speed_read;\n')
+
+          # 5) carplay_view.c: poll the speed file and redraw the toolbar only on change
+          sub('src/view/carplay_view.c',
+              '    int wait = (int)(v->next_ota_read - now);\n'
+              '    if (*timeout < 0 || wait < *timeout) *timeout = wait;\n'
+              '}\n'
+              '\n'
+              'static void log_ota_status(View *v) {\n',
+              '    int wait = (int)(v->next_ota_read - now);\n'
+              '    if (*timeout < 0 || wait < *timeout) *timeout = wait;\n'
+              '}\n'
+              '\n'
+              '// The QtCar-side plugin publishes VAPI_vehicleSpeed (mph -> km/h) here.\n'
+              'static void speed_tick(View *v, int *timeout) {\n'
+              '    int64_t now = monotonic_ms();\n'
+              '    if (now >= v->next_speed_read) {\n'
+              '        v->next_speed_read = now + 250;\n'
+              '        int kmh = -1;\n'
+              '        FILE *f = fopen("/tmp/allplay-tesla/speed", "r");\n'
+              '        if (f) {\n'
+              '            if (fscanf(f, "%d", &kmh) != 1 || kmh < 0 || kmh > 400) kmh = -1;\n'
+              '            fclose(f);\n'
+              '        }\n'
+              '        if (kmh != v->speed_kmh) {\n'
+              '            v->speed_kmh = kmh;\n'
+              '            v->settings.speed_kmh = kmh;\n'
+              '            if (!v->settings.open) {\n'
+              '                update_overlay(v);\n'
+              '                present(v);\n'
+              '            }\n'
+              '        }\n'
+              '    }\n'
+              '    int wait = (int)(v->next_speed_read - now);\n'
+              '    if (wait < 0) wait = 0;\n'
+              '    if (*timeout < 0 || wait < *timeout) *timeout = wait;\n'
+              '}\n'
+              '\n'
+              'static void log_ota_status(View *v) {\n')
+
+          # 6) carplay_view.c: call the tick from the main poll loop
+          sub('src/view/carplay_view.c',
+              '        park_tick(v, &timeout);\n'
+              '        publish_ota_switch(v, &timeout);\n',
+              '        park_tick(v, &timeout);\n'
+              '        publish_ota_switch(v, &timeout);\n'
+              '        speed_tick(v, &timeout);\n')
+
+          # 7) carplay_view.c: -1 until the first file read succeeds
+          sub('src/view/carplay_view.c',
+              '    View v = {.video = {1280, 720}, .window = {1180, 980}, .demo = true, .heartbeat = -1};\n',
+              '    View v = {.video = {1280, 720}, .window = {1180, 980}, .demo = true, .heartbeat = -1};\n'
+              '    v.speed_kmh = -1;\n'
+              '    v.settings.speed_kmh = -1;\n')
+
+          # 8) qtcar_inputs.cpp: publish the speed to the tmpfs file from the 50 ms tick
+          sub('src/plugin/qtcar_inputs.cpp',
+              '#include <chrono>\n'
+              '#include <cstdio>\n'
+              '#include <string_view>\n',
+              '#include <chrono>\n'
+              '#include <cmath>\n'
+              '#include <cstdio>\n'
+              '#include <string_view>\n')
+          sub('src/plugin/qtcar_inputs.cpp',
+              '    void timerEvent(QTimerEvent *) override {\n'
+              '        if (host.pollHost()) {\n',
+              '    int lastSpeed = -1;\n'
+              '    // CarPlayView draws the dock speed from this file. VAPI_vehicleSpeed is\n'
+              '    // in mph and stays valid at 0 (no CAN frame needed while speed is steady).\n'
+              '    void publishSpeed() {\n'
+              '        const double mph = model.number("VAPI_vehicleSpeed");\n'
+              '        int kmh = (std::isfinite(mph) && mph >= 0 && mph <= 250)\n'
+              '                      ? int(mph * 1.609344 + 0.5) : -1;\n'
+              '        if (kmh == lastSpeed) return;\n'
+              '        lastSpeed = kmh;\n'
+              '        std::FILE *f = std::fopen("/tmp/allplay-tesla/speed", "w");\n'
+              '        if (!f) return;\n'
+              '        std::fprintf(f, "%d\\n", kmh);\n'
+              '        std::fclose(f);\n'
+              '    }\n'
+              '    void timerEvent(QTimerEvent *) override {\n'
+              '        publishSpeed();\n'
+              '        if (host.pollHost()) {\n')
+
+          print('v7 speed readout patches applied')
           PY
 
       - name: Add Siri long-press voice gesture in native steering mode
