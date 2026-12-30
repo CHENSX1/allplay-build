@@ -418,10 +418,11 @@ jobs:
           # ---------------------------------------------------------------------------
           # v7: dock speed readout (km/h).
           #
-          # Data path (both processes run as root on the same /tmp):
+          # Data path (both processes run as the unprivileged tesla user; the
+          # phone-state/ directory is owned by tesla, while /tmp/allplay-tesla is root 755):
           #   QtCar plugin (libAllPlayView.so) -- QtCarInputs 50 ms timer
           #       reads VAPI_vehicleSpeed (mph, valid at 0, no CAN frame needed)
-          #       -> writes /tmp/allplay-tesla/speed ("<kmh>\n", -1 when unknown)
+          #       -> writes /tmp/allplay-tesla/phone-state/speed ("<kmh>\n", -1 when unknown)
           #   carplay-view -- speed_tick() polls that file every 250 ms
           #       -> stores the value in AllPlaySettings.speed_kmh
           #       -> rebuilds the toolbar overlay and re-presents only when it changed
@@ -487,7 +488,7 @@ jobs:
               '    if (now >= v->next_speed_read) {\n'
               '        v->next_speed_read = now + 250;\n'
               '        int kmh = -1;\n'
-              '        FILE *f = fopen("/tmp/allplay-tesla/speed", "r");\n'
+              '        FILE *f = fopen("/tmp/allplay-tesla/phone-state/speed", "r");\n'
               '        if (f) {\n'
               '            if (fscanf(f, "%d", &kmh) != 1 || kmh < 0 || kmh > 400) kmh = -1;\n'
               '            fclose(f);\n'
@@ -535,19 +536,21 @@ jobs:
           sub('src/plugin/qtcar_inputs.cpp',
               '    void timerEvent(QTimerEvent *) override {\n'
               '        if (host.pollHost()) {\n',
-              '    int lastSpeed = -1;\n'
+              '    int lastSpeed = -2;\n'
               '    // CarPlayView draws the dock speed from this file. VAPI_vehicleSpeed is\n'
               '    // in mph and stays valid at 0 (no CAN frame needed while speed is steady).\n'
+              '    // QtCar runs as the unprivileged tesla user: phone-state/ is tesla-owned,\n'
+              '    // the /tmp/allplay-tesla root is root-only 755.\n'
               '    void publishSpeed() {\n'
               '        const double mph = model.number("VAPI_vehicleSpeed");\n'
               '        int kmh = (std::isfinite(mph) && mph >= 0 && mph <= 250)\n'
               '                      ? int(mph * 1.609344 + 0.5) : -1;\n'
               '        if (kmh == lastSpeed) return;\n'
-              '        lastSpeed = kmh;\n'
-              '        std::FILE *f = std::fopen("/tmp/allplay-tesla/speed", "w");\n'
+              '        std::FILE *f = std::fopen("/tmp/allplay-tesla/phone-state/speed", "w");\n'
               '        if (!f) return;\n'
               '        std::fprintf(f, "%d\\n", kmh);\n'
               '        std::fclose(f);\n'
+              '        lastSpeed = kmh;\n'
               '    }\n'
               '    void timerEvent(QTimerEvent *) override {\n'
               '        publishSpeed();\n'
