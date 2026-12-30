@@ -1243,6 +1243,21 @@ jobs:
               '        fitNarrow();\n'
               '        WindowState s = state();\n')
 
+          # viewer main: accept the car-side supervisor's legacy 1180x1020 narrow size
+          sub('src/view/carplay_view.c',
+              '    if (v.qtcar_native && v.window.h == LEGACY_CONTENT_H) v.source_crop = LEGACY_CROP;\n'
+              '    int view_height = VIDEO_H - 2 * v.source_crop;\n',
+              '    // v8: the car-side supervisor binary still passes the old 1180x1020\n'
+              '    // narrow size (it is not part of the OTA tarball). Accept it and use\n'
+              '    // the new 1180x992 phone image locally.\n'
+              '    if (v.qtcar_native && v.tagged && v.video.w == NARROW && v.video.h == 1020) {\n'
+              '        v.video.h = VIDEO_H;\n'
+              '        if (v.window.w == NARROW && v.window.h == 1020) v.window.h = VIDEO_H;\n'
+              '        if (v.host.w == NARROW && v.host.h == 1020) v.host.h = VIDEO_H;\n'
+              '    }\n'
+              '    if (v.qtcar_native && v.window.h == LEGACY_CONTENT_H) v.source_crop = LEGACY_CROP;\n'
+              '    int view_height = VIDEO_H - 2 * v.source_crop;\n')
+
           print('v8 patches applied')
           PY
 
