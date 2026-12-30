@@ -1,4 +1,4 @@
-name: Build allplay-tesla (v10 v9 + waiting pages in the narrow pane)
+name: Build allplay-tesla (v11 stable 1180x1020 geometry + v10 waiting pages + prefs + supervisor)
 
 on:
   workflow_dispatch:
@@ -1567,6 +1567,45 @@ jobs:
               '                incoming_status = raw_timing && w == (WIDE | CARPLAY_STATUS_FRAME);\n',
               '                incoming_status = raw_timing &&\n'
               '                    (w & ~(uint32_t)CARPLAY_SPLIT_FRAME) == (WIDE | CARPLAY_STATUS_FRAME);\n')
+          PY
+
+      - name: v11 restore stable 1180x1020 geometry (fix off-screen AllPlayView)
+        working-directory: src
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def sub(path, old, new, required=True):
+              p = Path(path)
+              s = p.read_text(encoding='utf-8')
+              c = s.count(old)
+              assert c == 1, f'anchor count={c} in {path}:\n{old[:240]}'
+              p.write_text(s.replace(old, new, 1), encoding='utf-8')
+              print('patched', path)
+
+          # v8's 1180x1040 fitNarrow() made QtCar place AllPlayView at y=-1040
+          # (entirely above the 1920x1200 screen). Restore the proven 1020-row
+          # geometry while keeping the Dock pair, prefs, Canyon and supervisor.
+          sub('src/common/carplay_controls.h',
+              '    // v8: split viewArea 1188x1000 (visible narrow image 1180x992).\n'
+              '    CARPLAY_HEIGHT = 992, CARPLAY_WIDE_HEIGHT = 1180,\n',
+              '    CARPLAY_HEIGHT = 1020, CARPLAY_WIDE_HEIGHT = 1180,\n')
+
+          sub('src/view/carplay_view.c',
+              '    // v8: the 1180x992 compact image fills the right window top-to-bottom\n'
+              '    // (1180x1040 host), accepting a ~4.8% vertical stretch instead of bars.\n'
+              '    if (v->qtcar_native && content.w == NARROW && size.w == NARROW)\n'
+              '        r = (Rect){0, 0, size.w, size.h};\n',
+              '')
+
+          sub('src/plugin/layout_controller.cpp',
+              '    void apply(unsigned requestCode) {\n'
+              '        fitNarrow();\n'
+              '        WindowState s = state();\n',
+              '    void apply(unsigned requestCode) {\n'
+              '        // v11: fitNarrow() is disabled; growing the app window to\n'
+              '        // 1180x1040 made QtCar place AllPlayView at y=-1040 (off-screen).\n'
+              '        WindowState s = state();\n')
           PY
 
       - name: Install build dependencies
