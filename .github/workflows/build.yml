@@ -1,4 +1,4 @@
-name: Build allplay-tesla (v7 v6 + dock speed readout)
+name: Build allplay-tesla (v8 dock pair, split 1188x1000, right window 1180x1040, persisted switches, Canyon hotspot)
 
 on:
   workflow_dispatch:
@@ -565,6 +565,682 @@ jobs:
               '        if (host.pollHost()) {\n')
 
           print('v7 speed readout patches applied')
+          PY
+
+      - name: v8 dock pair, split 1188x1000, right window 1180x1040, persisted switches, hotspot Canyon
+        working-directory: src
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          root = Path('.')
+
+
+          def sub(path, old, new, count=1):
+              p = root / path
+              s = p.read_text(encoding='utf-8')
+              assert s.count(old) == count, f'anchor count={s.count(old)} != {count} in {path}:\n{old[:300]}'
+              p.write_text(s.replace(old, new) if count != 1 else s.replace(old, new, 1), encoding='utf-8')
+              print('patched', path)
+
+
+          def write(path, text):
+              p = root / path
+              p.parent.mkdir(parents=True, exist_ok=True)
+              p.write_text(text, encoding='utf-8')
+              print('wrote', path)
+
+
+          # ===========================================================================
+          # v8: (A) right dock pair, (B) split=1188x1000 / right window 1180x1040
+          #     (C) persisted switch defaults, (D) hotspot SSID "Canyon".
+          # ===========================================================================
+
+          # ---------------------------------------------------------------------------
+          # (B) geometry: narrow phone image 1180x992 inside split viewArea 1188x1000.
+          # ---------------------------------------------------------------------------
+          sub('src/common/carplay_controls.h',
+              '    CARPLAY_HEIGHT = 1020, CARPLAY_WIDE_HEIGHT = 1180,\n',
+              '    // v8: split viewArea 1188x1000 (visible narrow image 1180x992).\n'
+              '    CARPLAY_HEIGHT = 992, CARPLAY_WIDE_HEIGHT = 1180,\n')
+          sub('src/common/carplay_controls.h',
+              '    // In native mode the phone draws its right and bottom margins outside the\n'
+              '    // 1180x1020 window. Both areas start at the origin of the HD buffer.\n',
+              '    // In native mode the phone draws its right and bottom margins outside the\n'
+              '    // 1180x992 window. Both areas start at the origin of the HD buffer.\n')
+          # Keep the wide-mode lock/handle hit boxes where they were tuned (1020 base).
+          sub('src/common/carplay_controls.h',
+              'static inline int carplay_content_offset(int width) {\n'
+              '    return (carplay_content_height(width) - CARPLAY_HEIGHT) / 2;\n'
+              '}\n',
+              'static inline int carplay_content_offset(int width) {\n'
+              '    // The wide hit boxes were tuned against the original 1020-row base;\n'
+              '    // keep that base so the narrow height change does not move them.\n'
+              '    return (carplay_content_height(width) - 1020) / 2;\n'
+              '}\n')
+
+          # supervisor: pass the new narrow size to carplay-view
+          sub('src/supervisor/carplay_supervisor.c',
+              '        char *viewer[] = {"./carplay-view", "--layout", "--raw", "1180x1020",\n'
+              '                          "--size", "1180x1020", "--host-rect",\n'
+              '                          s->mode == PREVIEW ? "1180x1020+740+80" : "1180x1020+0+0",\n'
+              '                          "--heartbeat-fd", number, preview ? "--standalone" : "--offscreen",\n',
+              '        char raw[24], host[40];\n'
+              '        snprintf(raw, sizeof raw, "%dx%d", CARPLAY_NARROW, CARPLAY_HEIGHT);\n'
+              '        snprintf(host, sizeof host, "%dx%d+%s", CARPLAY_NARROW, CARPLAY_HEIGHT,\n'
+              '                 s->mode == PREVIEW ? "740+80" : "0+0");\n'
+              '        char *viewer[] = {"./carplay-view", "--layout", "--raw", raw,\n'
+              '                          "--size", raw, "--host-rect", host,\n'
+              '                          "--heartbeat-fd", number, preview ? "--standalone" : "--offscreen",\n')
+
+          # receiver: any narrow host width asks for the split viewArea (height may be 1040)
+          sub('src/receiver/receiver.cpp',
+              '    void viewport(int w, int h) {\n'
+              '        // Ignore transient widths while QtCar animates the app window.\n'
+              '        if (w == CARPLAY_NARROW && h == CARPLAY_HEIGHT) requested = true;\n'
+              '        if (w == nativeContent.w) requested = false;\n'
+              '    }\n',
+              '    void viewport(int w, int h) {\n'
+              '        // Ignore transient widths while QtCar animates the app window.\n'
+              '        // v8: the right window may be taller (1180x1040) than the 992-row\n'
+              '        // phone image, so the narrow width alone selects the split viewArea.\n'
+              '        (void)h;\n'
+              '        if (w == CARPLAY_NARROW) requested = true;\n'
+              '        if (w == nativeContent.w) requested = false;\n'
+              '    }\n')
+          sub('src/receiver/receiver.cpp',
+              '// The phone lays out an extra eight pixels on the right and bottom. The\n'
+              '// local viewport and its touch range stay at 1180x1020, with no resampling.\n',
+              '// The phone lays out an extra eight pixels on the right and bottom. The\n'
+              '// local viewport and its touch range stay at 1180x992, with no resampling.\n')
+          # (no receiver log format change: split=1188x1000 comes from the constants)
+          # viewer: layout / native layout handling for a 1180x1040 right window
+          sub('src/receiver/native_video.cpp',
+              '    // contains only the negotiated 1920x1080 or 1180x1020 phone image.\n',
+              '    // contains only the negotiated 1920x1080 or 1180x992 phone image.\n')
+
+          sub('src/view/carplay_view.c',
+              '#include "layout_preferences.h"\n',
+              '#include "layout_preferences.h"\n'
+              '#include "allplay_prefs.h"\n')
+          sub('src/view/carplay_view.c',
+              '// Display the top-left 1180x1020 of the phone\'s larger split area at 1:1.\n',
+              '// Display the top-left 1180x992 of the phone\'s larger split area at 1:1.\n')
+          # layout(): right window fills top-to-bottom (vertical stretch)
+          sub('src/view/carplay_view.c',
+              '    if (v->qtcar_native && size.w == WIDE && size.h == VIEWPORT_H &&\n'
+              '        content.w == WIDE && content.h == CARPLAY_NATIVE_WIDE_HEIGHT)\n'
+              '        r = (Rect){0, 0, size.w, size.h};\n',
+              '    if (v->qtcar_native && size.w == WIDE && size.h == VIEWPORT_H &&\n'
+              '        content.w == WIDE && content.h == CARPLAY_NATIVE_WIDE_HEIGHT)\n'
+              '        r = (Rect){0, 0, size.w, size.h};\n'
+              '    // v8: the 1180x992 compact image fills the right window top-to-bottom\n'
+              '    // (1180x1040 host), accepting a ~4.8% vertical stretch instead of bars.\n'
+              '    if (v->qtcar_native && content.w == NARROW && size.w == NARROW)\n'
+              '        r = (Rect){0, 0, size.w, size.h};\n')
+          # refresh_right_layer / finish_right_layer use the actual narrow host height
+          sub('src/view/carplay_view.c',
+              '    layout(v, (Size){NARROW, VIDEO_H}, false);\n'
+              '    v->row_request = NextRequest(v->d);\n'
+              '    XResizeWindow(v->d, v->win, NARROW, VIDEO_H - 1);\n'
+              '    XFlush(v->d);\n'
+              '    v->restore_row_at = monotonic_ms() + 17;\n'
+              '    fprintf(stderr, "[AllPlayLayer] viewer=rebind xid=%lu cause=assist_return "\n'
+              '            "serial=%lu intermediate=%dx%d\\n", v->win, v->row_request, NARROW, VIDEO_H - 1);\n',
+              '    layout(v, (Size){NARROW, v->host.h}, false);\n'
+              '    v->row_request = NextRequest(v->d);\n'
+              '    XResizeWindow(v->d, v->win, NARROW, v->host.h - 1);\n'
+              '    XFlush(v->d);\n'
+              '    v->restore_row_at = monotonic_ms() + 17;\n'
+              '    fprintf(stderr, "[AllPlayLayer] viewer=rebind xid=%lu cause=assist_return "\n'
+              '            "serial=%lu intermediate=%dx%d\\n", v->win, v->row_request, NARROW, v->host.h - 1);\n')
+          sub('src/view/carplay_view.c',
+              '    if (v->window.w != NARROW || v->window.h != VIDEO_H) return;\n'
+              '    XResizeWindow(v->d, v->win, NARROW, VIDEO_H);\n'
+              '    present(v);\n'
+              '    XWindowAttributes a;\n'
+              '    if (XGetWindowAttributes(v->d, v->win, &a))\n'
+              '        fprintf(stderr, "[AllPlayLayer] viewer=rebind_done xid=%lu actual=%dx%d "\n'
+              '                "map_state=%d match=%d\\n", v->win, a.width, a.height, a.map_state,\n'
+              '                a.width == NARROW && a.height == VIDEO_H);\n',
+              '    if (v->window.w != NARROW || v->window.h != v->host.h) return;\n'
+              '    XResizeWindow(v->d, v->win, NARROW, v->host.h);\n'
+              '    present(v);\n'
+              '    XWindowAttributes a;\n'
+              '    if (XGetWindowAttributes(v->d, v->win, &a))\n'
+              '        fprintf(stderr, "[AllPlayLayer] viewer=rebind_done xid=%lu actual=%dx%d "\n'
+              '                "map_state=%d match=%d\\n", v->win, a.width, a.height, a.map_state,\n'
+              '                a.width == NARROW && a.height == v->host.h);\n')
+          sub('src/view/carplay_view.c',
+              '    bool refresh_layer = assist_return && v->ready && v->mapped &&\n'
+              '        !retained && host.w == NARROW && host.h == VIDEO_H &&\n'
+              '        v->window.w == host.w && v->window.h == host.h;\n',
+              '    bool refresh_layer = assist_return && v->ready && v->mapped &&\n'
+              '        !retained && host.w == NARROW &&\n'
+              '        v->window.w == host.w && v->window.h == host.h;\n')
+          sub('src/view/carplay_view.c',
+              '    bool prepared = !retained && v->swap && ((v->host.w == NARROW && host.w == WIDE && host.h == VIEWPORT_H) ||\n'
+              '                               (v->host.w == WIDE && host.w == NARROW && host.h == VIDEO_H));\n',
+              '    bool prepared = !retained && v->swap && ((v->host.w == NARROW && host.w == WIDE && host.h == VIEWPORT_H) ||\n'
+              '                               (v->host.w == WIDE && host.w == NARROW));\n')
+          sub('src/view/carplay_view.c',
+              '        bool expanding = v->window.w == NARROW && v->window.h == VIDEO_H &&\n'
+              '                         host.w == WIDE && host.h == VIEWPORT_H;\n'
+              '        bool shrinking = v->window.w == WIDE && v->window.h == VIEWPORT_H &&\n'
+              '                         host.w == NARROW && host.h == VIDEO_H;\n',
+              '        bool expanding = v->window.w == NARROW &&\n'
+              '                         host.w == WIDE && host.h == VIEWPORT_H;\n'
+              '        bool shrinking = v->window.w == WIDE && v->window.h == VIEWPORT_H &&\n'
+              '                         host.w == NARROW;\n')
+          sub('src/view/carplay_view.c',
+              '            ((hit == SETTINGS_EXPAND && v->compact && v->host.w == NARROW && v->host.h == VIDEO_H) ||\n'
+              '             (hit == SETTINGS_SHRINK && !v->compact && v->host.w == WIDE && v->host.h == VIEWPORT_H))) {\n'
+              '            v->swap = SWAP_PRESSED;\n'
+              '            // A lost release must not leave the last frame pinned forever.\n'
+              '            v->area_deadline = monotonic_ms() + PRESS_WAIT_MS;\n'
+              '            printf("viewport %d %d\\n", v->compact ? WIDE : NARROW, v->compact ? VIEWPORT_H : VIDEO_H);\n',
+              '            ((hit == SETTINGS_EXPAND && v->compact && v->host.w == NARROW) ||\n'
+              '             (hit == SETTINGS_SHRINK && !v->compact && v->host.w == WIDE && v->host.h == VIEWPORT_H))) {\n'
+              '            v->swap = SWAP_PRESSED;\n'
+              '            // A lost release must not leave the last frame pinned forever.\n'
+              '            v->area_deadline = monotonic_ms() + PRESS_WAIT_MS;\n'
+              '            printf("viewport %d %d\\n", v->compact ? WIDE : NARROW, v->compact ? VIEWPORT_H : v->host.h);\n')
+          sub('src/view/carplay_view.c',
+              '                    bool intermediate = v->row_request && ev.xconfigure.width == NARROW &&\n'
+              '                        ev.xconfigure.height == VIDEO_H - 1 && v->host.h != VIDEO_H - 1;\n',
+              '                    bool intermediate = v->row_request && ev.xconfigure.width == NARROW &&\n'
+              '                        ev.xconfigure.height == v->host.h - 1;\n')
+          sub('src/view/carplay_view.c',
+              '                            "--qtcar-native requires --offscreen --layout and starts AllPlayView at 1180x1020.\\n"\n',
+              '                            "--qtcar-native requires --offscreen --layout and starts AllPlayView at 1180x992.\\n"\n')
+          sub('src/view/carplay_view.c',
+              '                            "--layout accepts width-tagged frames. A visible preview stays at 1180x1020.\\n"\n',
+              '                            "--layout accepts width-tagged frames. A visible preview stays at 1180x992.\\n"\n')
+          sub('src/view/carplay_view.c',
+              '        fprintf(stderr, "--layout requires --raw 1180x1020 --size 1180x%d "\n'
+              '                        "--host-rect 1180x%d+X+Y (use +0+0 with --offscreen)\\n",\n'
+              '                        view_height, view_height);\n',
+              '        fprintf(stderr, "--layout requires --raw 1180x%d --size 1180x%d "\n'
+              '                        "--host-rect 1180x%d+X+Y (use +0+0 with --offscreen)\\n",\n'
+              '                        VIDEO_H, view_height, view_height);\n')
+
+          # ---------------------------------------------------------------------------
+          # (A) dock: 全屏/收窄 and 设置 side by side in the right blank area
+          # ---------------------------------------------------------------------------
+          sub('src/view/settings.c',
+              '#include "settings.h"\n',
+              '#include "settings.h"\n#include "allplay_prefs.h"\n')
+          sub('src/view/settings.c',
+              '    // Dock-embedded controls: left/right blank areas of the bottom dock.\n'
+              '    DOCK_LEFT_PERCENT = 26, DOCK_RIGHT_PERCENT = 74,\n'
+              '    DOCK_HIT = 64, DOCK_ROW_H = 100\n',
+              '    // Dock-embedded controls: the width button sits directly left of the\n'
+              '    // settings gear in the right blank area (v8: one compact pair).\n'
+              '    DOCK_LEFT_PERCENT = 26, DOCK_RIGHT_PERCENT = 74,\n'
+              '    DOCK_PAIR_STEP = 76, DOCK_HIT = 40, DOCK_ROW_H = 100\n')
+          sub('src/view/settings.c',
+              '        if (bar->position == SETTINGS_DOCK) {\n'
+              '            const int left = bar->w * DOCK_LEFT_PERCENT / 100;\n'
+              '            const int right = bar->w * DOCK_RIGHT_PERCENT / 100;\n'
+              '            const int cy = bar->h / 2;\n'
+              '            if (y < cy - DOCK_HIT || y >= cy + DOCK_HIT) return SETTINGS_NONE;\n'
+              '            // Settings stays live even while the buttons are hidden.\n'
+              '            if (x >= right - DOCK_HIT && x < right + DOCK_HIT) return SETTINGS_OPEN;\n'
+              '            if (!s->hide_toolbar && (s->layout_flags & ALLPLAY_CONTROLS) &&\n'
+              '                x >= left - DOCK_HIT && x < left + DOCK_HIT)\n'
+              '                return width_action(s->layout_flags);\n'
+              '            return SETTINGS_NONE;\n'
+              '        }\n',
+              '        if (bar->position == SETTINGS_DOCK) {\n'
+              '            const int right = bar->w * DOCK_RIGHT_PERCENT / 100;\n'
+              '            const int cy = bar->h / 2;\n'
+              '            if (y < cy - DOCK_HIT || y >= cy + DOCK_HIT) return SETTINGS_NONE;\n'
+              '            // Settings stays live even while the buttons are hidden.\n'
+              '            if (x >= right - DOCK_HIT && x < right + DOCK_HIT) return SETTINGS_OPEN;\n'
+              '            // v8: the width button is the pair partner just left of settings.\n'
+              '            if (!s->hide_toolbar && (s->layout_flags & ALLPLAY_CONTROLS) &&\n'
+              '                x >= right - DOCK_PAIR_STEP - DOCK_HIT && x < right - DOCK_HIT)\n'
+              '                return width_action(s->layout_flags);\n'
+              '            return SETTINGS_NONE;\n'
+              '        }\n')
+          sub('src/view/settings.c',
+              '        const bool controls = s->layout_flags & ALLPLAY_CONTROLS;\n'
+              '        const SettingsAction action = width_action(s->layout_flags);\n'
+              '        int cy = h / 2;\n'
+              '        if (controls) {\n'
+              '            int cx = w * DOCK_LEFT_PERCENT / 100;\n'
+              '            color(c, action == SETTINGS_DISABLED ? 0x999999 : ink);\n'
+              '            width_icon(c, cx, cy - 13, action == SETTINGS_SHRINK);\n'
+              '            carplay_label(c, action == SETTINGS_SHRINK ? "收窄" : "全屏", cx, cy + 19, 19, true);\n'
+              '        }\n'
+              '        int cx = w * DOCK_RIGHT_PERCENT / 100;\n'
+              '        color(c, ink);\n'
+              '        gear_icon(c, cx, cy - 13, .78);\n'
+              '        carplay_label(c, "设置", cx, cy + 19, 19, true);\n'
+              '        return;\n',
+              '        const bool controls = s->layout_flags & ALLPLAY_CONTROLS;\n'
+              '        const SettingsAction action = width_action(s->layout_flags);\n'
+              '        int cy = h / 2;\n'
+              '        int cx = w * DOCK_RIGHT_PERCENT / 100;\n'
+              '        if (controls) {\n'
+              '            int bx = cx - DOCK_PAIR_STEP;\n'
+              '            color(c, action == SETTINGS_DISABLED ? 0x999999 : ink);\n'
+              '            width_icon(c, bx, cy - 13, action == SETTINGS_SHRINK);\n'
+              '            carplay_label(c, action == SETTINGS_SHRINK ? "收窄" : "全屏", bx, cy + 19, 19, true);\n'
+              '        }\n'
+              '        color(c, ink);\n'
+              '        gear_icon(c, cx, cy - 13, .78);\n'
+              '        carplay_label(c, "设置", cx, cy + 19, 19, true);\n'
+              '        return;\n')
+          sub('src/view/settings.c',
+              '    label(c, "隐藏 Dock 上的两个按钮，点 Dock 右侧空白处仍可打开设置", 188, y + 18, 21, false, SECONDARY);\n',
+              '    label(c, "隐藏 Dock 上的全屏/设置按钮，点 Dock 右侧齿轮处仍可打开设置", 188, y + 18, 21, false, SECONDARY);\n')
+
+          # ---------------------------------------------------------------------------
+          # (C) persisted switch defaults: /home/tesla/.allplay_prefs
+          # ---------------------------------------------------------------------------
+          write('src/common/allplay_prefs.h', '''// v8: tiny persisted preference store shared by carplay-view (tesla) and
+          // allplay-rootd (root): one "key=value" line per switch in
+          // /home/tesla/.allplay_prefs. X11 root properties stay the fast in-session
+          // transport; this file restores the user's switches after a reboot.
+          #pragma once
+          #include <stdbool.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/stat.h>
+
+          #define ALLPLAY_PREFS_PATH "/home/tesla/.allplay_prefs"
+          #define ALLPLAY_PREFS_LINES 64
+
+          static inline const char *allplay_prefs_path(void) {
+              const char *p = getenv("ALLPLAY_PREFS");
+              return p && *p ? p : ALLPLAY_PREFS_PATH;
+          }
+
+          static inline bool allplay_pref_get(const char *key, char *out, size_t cap) {
+              FILE *f = fopen(allplay_prefs_path(), "r");
+              if (!f) return false;
+              char line[256];
+              bool found = false;
+              while (fgets(line, sizeof line, f)) {
+                  char *nl = strchr(line, '\\n');
+                  if (nl) *nl = 0;
+                  char *eq = strchr(line, '=');
+                  if (!eq) continue;
+                  *eq = 0;
+                  if (strcmp(line, key)) continue;
+                  snprintf(out, cap, "%s", eq + 1);
+                  found = true;
+                  break;
+              }
+              fclose(f);
+              return found;
+          }
+
+          static inline int allplay_pref_int(const char *key, int fallback) {
+              char v[32];
+              if (!allplay_pref_get(key, v, sizeof v)) return fallback;
+              char *end = NULL;
+              long n = strtol(v, &end, 10);
+              return v[0] && end && !*end ? (int)n : fallback;
+          }
+
+          // Replace or append one key atomically. Returns false when the file cannot
+          // be written (the in-session switch still works through the X property).
+          static inline bool allplay_pref_set(const char *key, int value) {
+              const char *file = allplay_prefs_path();
+              char lines[ALLPLAY_PREFS_LINES][200];
+              int n = 0;
+              bool replaced = false;
+              FILE *f = fopen(file, "r");
+              if (f) {
+                  char line[200];
+                  while (n < ALLPLAY_PREFS_LINES && fgets(line, sizeof line, f)) {
+                      char *nl = strchr(line, '\\n');
+                      if (nl) *nl = 0;
+                      char *cr = strchr(line, '\\r');
+                      if (cr) *cr = 0;
+                      if (!*line) continue;
+                      char *eq = strchr(line, '=');
+                      size_t klen = eq ? (size_t)(eq - line) : 0;
+                      if (eq && klen == strlen(key) && !strncmp(line, key, klen)) {
+                          snprintf(lines[n], sizeof lines[n], "%s=%d", key, value);
+                          replaced = true;
+                      } else {
+                          snprintf(lines[n], sizeof lines[n], "%s", line);
+                      }
+                      n++;
+                  }
+                  fclose(f);
+              }
+              if (!replaced) {
+                  if (n >= ALLPLAY_PREFS_LINES) return false;
+                  snprintf(lines[n], sizeof lines[n], "%s=%d", key, value);
+                  n++;
+              }
+              char tmp[256];
+              snprintf(tmp, sizeof tmp, "%s.tmp", file);
+              f = fopen(tmp, "w");
+              if (!f) return false;
+              for (int i = 0; i < n; i++) fprintf(f, "%s\\n", lines[i]);
+              if (fclose(f)) { remove(tmp); return false; }
+              chmod(tmp, 0644);
+              if (rename(tmp, file)) { remove(tmp); return false; }
+              return true;
+          }
+          ''')
+
+          # viewer: restore switch defaults at startup and republish the X properties
+          sub('src/view/carplay_view.c',
+              '        v.fixed_size_atom = XInternAtom(d, ALLPLAY_FIXED_SIZE_ATOM, False);\n'
+              '        v.settings.fixed_size = allplay_read_fixed_size(d, v.fixed_size_atom);\n'
+              '        v.restore_atom = XInternAtom(d, ALLPLAY_RESTORE_ATOM, False);\n'
+              '        const AllPlayRestoreSettings restore = allplay_read_restore(d, v.restore_atom);\n'
+              '        v.settings.auto_restore = restore.enabled;\n'
+              '        v.settings.restore_seconds = restore.seconds;\n'
+              '        v.geofence_atom = XInternAtom(d, ALLPLAY_GEOFENCE_ATOM, False);\n'
+              '        v.settings.geofence = allplay_read_geofence(d, v.geofence_atom);\n'
+              '        v.hide_toolbar_atom = XInternAtom(d, ALLPLAY_HIDE_TOOLBAR_ATOM, False);\n'
+              '        v.settings.hide_toolbar = allplay_read_hide_toolbar(d, v.hide_toolbar_atom);\n'
+              '    }\n',
+              '        v.fixed_size_atom = XInternAtom(d, ALLPLAY_FIXED_SIZE_ATOM, False);\n'
+              '        v.restore_atom = XInternAtom(d, ALLPLAY_RESTORE_ATOM, False);\n'
+              '        v.geofence_atom = XInternAtom(d, ALLPLAY_GEOFENCE_ATOM, False);\n'
+              '        v.hide_toolbar_atom = XInternAtom(d, ALLPLAY_HIDE_TOOLBAR_ATOM, False);\n'
+              '        // v8: when an X property is missing (first start after reboot) take\n'
+              '        // the persisted switch from ~/.allplay_prefs, else the new defaults:\n'
+              '        // auto-restore on / 3 s, hide-toolbar on, fixed size and geofence off.\n'
+              '        Window root_win = DefaultRootWindow(d);\n'
+              '        unsigned long one = 0, pair[2] = {0, 0};\n'
+              '        bool x_fixed = allplay_read_cardinals(d, v.fixed_size_atom, &one, 1) && one <= 1;\n'
+              '        v.settings.fixed_size = x_fixed ? one != 0 : allplay_pref_int("fixed_size", 0) != 0;\n'
+              '        if (!x_fixed) {\n'
+              '            const unsigned long value = v.settings.fixed_size;\n'
+              '            XChangeProperty(d, root_win, v.fixed_size_atom, XA_CARDINAL, 32, PropModeReplace,\n'
+              '                            (const unsigned char *)&value, 1);\n'
+              '        }\n'
+              '        bool x_restore = allplay_read_cardinals(d, v.restore_atom, pair, 2) && pair[0] <= 1 &&\n'
+              '                         pair[1] >= ALLPLAY_RESTORE_MIN_SECONDS &&\n'
+              '                         pair[1] <= ALLPLAY_RESTORE_MAX_SECONDS;\n'
+              '        if (x_restore) {\n'
+              '            v.settings.auto_restore = pair[0] != 0;\n'
+              '            v.settings.restore_seconds = (unsigned)pair[1];\n'
+              '        } else {\n'
+              '            int secs = allplay_pref_int("restore_seconds", ALLPLAY_RESTORE_DEFAULT_SECONDS);\n'
+              '            if (secs < ALLPLAY_RESTORE_MIN_SECONDS) secs = ALLPLAY_RESTORE_MIN_SECONDS;\n'
+              '            if (secs > ALLPLAY_RESTORE_MAX_SECONDS) secs = ALLPLAY_RESTORE_MAX_SECONDS;\n'
+              '            v.settings.auto_restore = allplay_pref_int("auto_restore", 1) != 0;\n'
+              '            v.settings.restore_seconds = (unsigned)secs;\n'
+              '            const unsigned long values[] = {v.settings.auto_restore, v.settings.restore_seconds};\n'
+              '            XChangeProperty(d, root_win, v.restore_atom, XA_CARDINAL, 32, PropModeReplace,\n'
+              '                            (const unsigned char *)values, 2);\n'
+              '        }\n'
+              '        bool x_geofence = allplay_read_cardinals(d, v.geofence_atom, &one, 1) && one <= 1;\n'
+              '        v.settings.geofence = x_geofence ? one != 0 : allplay_pref_int("geofence", 0) != 0;\n'
+              '        if (!x_geofence) {\n'
+              '            const unsigned long value = v.settings.geofence;\n'
+              '            XChangeProperty(d, root_win, v.geofence_atom, XA_CARDINAL, 32, PropModeReplace,\n'
+              '                            (const unsigned char *)&value, 1);\n'
+              '        }\n'
+              '        bool x_hide = allplay_read_cardinals(d, v.hide_toolbar_atom, &one, 1) && one <= 1;\n'
+              '        v.settings.hide_toolbar = x_hide ? one != 0 : allplay_pref_int("hide_toolbar", 1) != 0;\n'
+              '        if (!x_hide) {\n'
+              '            const unsigned long value = v.settings.hide_toolbar;\n'
+              '            XChangeProperty(d, root_win, v.hide_toolbar_atom, XA_CARDINAL, 32, PropModeReplace,\n'
+              '                            (const unsigned char *)&value, 1);\n'
+              '        }\n'
+              '        XFlush(d);\n'
+              '    }\n')
+          # viewer: persist every toggle next to its X property write
+          sub('src/view/carplay_view.c',
+              '        if (v->hide_toolbar_atom && hide_toolbar != v->settings.hide_toolbar) {\n'
+              '            const unsigned long value = v->settings.hide_toolbar;\n'
+              '            XChangeProperty(v->d, DefaultRootWindow(v->d), v->hide_toolbar_atom, XA_CARDINAL,\n'
+              '                            32, PropModeReplace, (const unsigned char *)&value, 1);\n'
+              '            XFlush(v->d);\n'
+              '        }\n'
+              '        update_overlay(v);\n',
+              '        if (v->hide_toolbar_atom && hide_toolbar != v->settings.hide_toolbar) {\n'
+              '            const unsigned long value = v->settings.hide_toolbar;\n'
+              '            XChangeProperty(v->d, DefaultRootWindow(v->d), v->hide_toolbar_atom, XA_CARDINAL,\n'
+              '                            32, PropModeReplace, (const unsigned char *)&value, 1);\n'
+              '            XFlush(v->d);\n'
+              '        }\n'
+              '        // v8: keep the persisted copy in sync for the next boot.\n'
+              '        if (fixed_size != v->settings.fixed_size)\n'
+              '            allplay_pref_set("fixed_size", v->settings.fixed_size ? 1 : 0);\n'
+              '        if (auto_restore != v->settings.auto_restore || seconds != v->settings.restore_seconds) {\n'
+              '            allplay_pref_set("auto_restore", v->settings.auto_restore ? 1 : 0);\n'
+              '            allplay_pref_set("restore_seconds", (int)v->settings.restore_seconds);\n'
+              '        }\n'
+              '        if (geofence != v->settings.geofence)\n'
+              '            allplay_pref_set("geofence", v->settings.geofence ? 1 : 0);\n'
+              '        if (hide_toolbar != v->settings.hide_toolbar)\n'
+              '            allplay_pref_set("hide_toolbar", v->settings.hide_toolbar ? 1 : 0);\n'
+              '        update_overlay(v);\n')
+
+          # settings.c: persist bluetooth/hotspot and va_block/sim_share toggles
+          sub('src/view/settings.c',
+              'static void toggle(SettingsSwitch *s, const char *name) {\n'
+              '    s->on = !s->on;\n'
+              '    if (!s->on) s->starting = false;\n'
+              '    // Keep the standalone viewer usable without a settings backend. For a\n'
+              '    // delivered request, allow rootd a short time to publish its pending bit.\n'
+              '    s->wait_until = ask_allplay_rootd(name, s->on ? "on" : "off") ? now_ms() + 1000 : 0;\n'
+              '}\n',
+              'static void toggle(SettingsSwitch *s, const char *name) {\n'
+              '    s->on = !s->on;\n'
+              '    if (!s->on) s->starting = false;\n'
+              '    // Keep the standalone viewer usable without a settings backend. For a\n'
+              '    // delivered request, allow rootd a short time to publish its pending bit.\n'
+              '    bool sent = ask_allplay_rootd(name, s->on ? "on" : "off");\n'
+              '    if (sent) allplay_pref_set(name, s->on ? 1 : 0);\n'
+              '    s->wait_until = sent ? now_ms() + 1000 : 0;\n'
+              '}\n')
+          sub('src/view/settings.c',
+              '        ConfirmedSwitch *control = sim ? &s->sim_share : &s->va_block;\n'
+              '        bool sent = ask_allplay_rootd(sim ? "sim-share" : "va-block", control->state ? "off" : "on");\n'
+              '        if (sim && sent) settings_clear_hotspot_info(s);\n',
+              '        ConfirmedSwitch *control = sim ? &s->sim_share : &s->va_block;\n'
+              '        bool sent = ask_allplay_rootd(sim ? "sim-share" : "va-block", control->state ? "off" : "on");\n'
+              '        if (sent) allplay_pref_set(sim ? "sim_share" : "va_block", control->state ? 0 : 1);\n'
+              '        if (sim && sent) settings_clear_hotspot_info(s);\n')
+
+          # restore default delay 3 s (was 5 s)
+          sub('src/common/layout_protocol.h',
+              '    ALLPLAY_RESTORE_DEFAULT_SECONDS = 5\n',
+              '    ALLPLAY_RESTORE_DEFAULT_SECONDS = 3\n')
+
+          # rootd: prefs at startup, va_block default off, sim-share default on
+          sub('src/rootd/allplay_rootd.c',
+              '#include "hotspot_info.h"\n',
+              '#include "hotspot_info.h"\n#include "allplay_prefs.h"\n')
+          sub('src/rootd/allplay_rootd.c',
+              'static bool hotspot_credentials(HotspotInfo *info, int timeout_ms) {\n'
+              '    // A ConnMan change while this AP is running must not change the\n'
+              '    // credentials handed to a phone until the new network is actually up.\n'
+              '    if (rootd_ap_owned()) return rootd_ap_info(info);\n'
+              '    return connman_get_string("SapSsid", info->ssid, sizeof info->ssid, timeout_ms) &&\n'
+              '           connman_get_string("SapPwd", info->password, sizeof info->password, timeout_ms);\n'
+              '}\n',
+              '// v8: CarPlay hotspot name (password still comes from ConnMan SapPwd).\n'
+              '#define ALLPLAY_HOTSPOT_SSID "Canyon"\n'
+              'static void override_hotspot_ssid(HotspotInfo *info) {\n'
+              '    if (strlen(ALLPLAY_HOTSPOT_SSID) < sizeof info->ssid) {\n'
+              '        memset(info->ssid, 0, sizeof info->ssid);\n'
+              '        strcpy(info->ssid, ALLPLAY_HOTSPOT_SSID);\n'
+              '    }\n'
+              '}\n'
+              '\n'
+              'static bool hotspot_credentials(HotspotInfo *info, int timeout_ms) {\n'
+              '    // A ConnMan change while this AP is running must not change the\n'
+              '    // credentials handed to a phone until the new network is actually up.\n'
+              '    bool ok;\n'
+              '    if (rootd_ap_owned()) ok = rootd_ap_info(info);\n'
+              '    else ok = connman_get_string("SapSsid", info->ssid, sizeof info->ssid, timeout_ms) &&\n'
+              '              connman_get_string("SapPwd", info->password, sizeof info->password, timeout_ms);\n'
+              '    if (!ok) return false;\n'
+              '    override_hotspot_ssid(info);\n'
+              '    return true;\n'
+              '}\n')
+          # split apply_switches into reusable helpers + startup prefs
+          sub('src/rootd/allplay_rootd.c',
+              '    int bt = rootd_control_take(true);\n'
+              '    if (bt >= 0) {\n'
+              '#ifndef ALLPLAY_HOSTED\n'
+              '        front_enable_until = 0;\n'
+              '        if (!bt) front_phone = (FrontPhoneRetry){0};\n'
+              '        else if (!rootd_phones_previous()) front_enable_until = now_ms() + 60000;\n'
+              '        else {\n'
+              '            rootd_front_phone_arm(&front_phone, &adapter, rootd_phones_previous(), true, now_ms());\n'
+              '            if (front_phone.id[0]) front_guard.next_probe = 0;\n'
+              '        }\n'
+              '#endif\n'
+              '        if (bt && front_guard.fallback) {\n'
+              '            front_guard = (FrontGuard){0};\n'
+              '#ifndef ALLPLAY_HOSTED\n'
+              '            front_bt_handover_failures = 0;\n'
+              '            front_bt_retry_at = 0;\n'
+              '#endif\n'
+              '        }\n'
+              '        failed_adapter[0] = 0;\n'
+              '        radio_request(WAKE_BT, bt != 0);\n'
+              '        publish_switches(actual_bt, pending_switches() | 1u);\n'
+              '        if (bt) bluetooth_enable();\n'
+              '        else bluetooth_disable();\n'
+              '        if (!running) return;\n'
+              '        sync_switches();\n'
+              '    }\n'
+              '    int hotspot = rootd_control_take(false);\n'
+              '    if (hotspot >= 0) {\n'
+              '        radio_request(WAKE_AP, hotspot != 0);\n'
+              '        publish_switches(actual_bt, pending_switches() | 2u);\n'
+              '        if (hotspot) hotspot_enable();\n'
+              '        else hotspot_disable();\n'
+              '        if (running) sync_switches();\n'
+              '    }\n'
+              '}\n',
+              '    int bt = rootd_control_take(true);\n'
+              '    if (bt >= 0) apply_bluetooth_switch(bt != 0);\n'
+              '    int hotspot = rootd_control_take(false);\n'
+              '    if (hotspot >= 0) apply_hotspot_switch(hotspot != 0);\n'
+              '}\n')
+          sub('src/rootd/allplay_rootd.c',
+              '// The reader keeps consuming receiver heartbeats while ConnMan is busy.\n'
+              '// Only this thread changes radio state or publishes a confirmed switch value.\n'
+              'static void apply_switches(void) {\n',
+              '// Single switch actions shared by the control socket and boot defaults.\n'
+              'static void apply_bluetooth_switch(bool bt) {\n'
+              '#ifndef ALLPLAY_HOSTED\n'
+              '    front_enable_until = 0;\n'
+              '    if (!bt) front_phone = (FrontPhoneRetry){0};\n'
+              '    else if (!rootd_phones_previous()) front_enable_until = now_ms() + 60000;\n'
+              '    else {\n'
+              '        rootd_front_phone_arm(&front_phone, &adapter, rootd_phones_previous(), true, now_ms());\n'
+              '        if (front_phone.id[0]) front_guard.next_probe = 0;\n'
+              '    }\n'
+              '#endif\n'
+              '    if (bt && front_guard.fallback) {\n'
+              '        front_guard = (FrontGuard){0};\n'
+              '#ifndef ALLPLAY_HOSTED\n'
+              '        front_bt_handover_failures = 0;\n'
+              '        front_bt_retry_at = 0;\n'
+              '#endif\n'
+              '    }\n'
+              '    failed_adapter[0] = 0;\n'
+              '    radio_request(WAKE_BT, bt);\n'
+              '    publish_switches(actual_bt, pending_switches() | 1u);\n'
+              '    if (bt) bluetooth_enable();\n'
+              '    else bluetooth_disable();\n'
+              '    if (!running) return;\n'
+              '    sync_switches();\n'
+              '}\n'
+              '\n'
+              'static void apply_hotspot_switch(bool hotspot) {\n'
+              '    radio_request(WAKE_AP, hotspot);\n'
+              '    publish_switches(actual_bt, pending_switches() | 2u);\n'
+              '    if (hotspot) hotspot_enable();\n'
+              '    else hotspot_disable();\n'
+              '    if (running) sync_switches();\n'
+              '}\n'
+              '\n'
+              '// The reader keeps consuming receiver heartbeats while ConnMan is busy.\n'
+              '// Only this thread changes radio state or publishes a confirmed switch value.\n'
+              'static void apply_switches(void) {\n')
+          sub('src/rootd/allplay_rootd.c',
+              '    // Apply the default once, after startup can no longer fail early.\n'
+              '    // An explicit off request lasts for the rest of this session.\n'
+              '    set_va_block(true);\n',
+              '    // Apply the persisted / default OTA block once, after startup can no\n'
+              '    // longer fail early. v8: off by default (was hardcoded on).\n'
+              '    set_va_block(allplay_pref_int("va_block", 0) != 0);\n')
+          sub('src/rootd/allplay_rootd.c',
+              '    sync_switches();\n'
+              '    rootd_phones_sync(ensure_bus() ? bus : NULL, DEVICES_PATH, viewer_group, NULL,\n'
+              '                      adapter.path[0] ? &adapter : NULL);\n',
+              '    sync_switches();\n'
+              '    // v8: restore the switches persisted by carplay-view. Defaults match\n'
+              '    // the previous behaviour for Bluetooth / hotspot (on) and enable the\n'
+              '    // SIM share that the user keeps on.\n'
+              '    share_requested = allplay_pref_int("sim_share", 1) != 0;\n'
+              '    next_switch_check = 0;\n'
+              '    if (allplay_pref_int("bluetooth", 1) == 0) apply_bluetooth_switch(false);\n'
+              '    if (allplay_pref_int("hotspot", 1) == 0) apply_hotspot_switch(false);\n'
+              '    rootd_phones_sync(ensure_bus() ? bus : NULL, DEVICES_PATH, viewer_group, NULL,\n'
+              '                      adapter.path[0] ? &adapter : NULL);\n')
+
+          # ---------------------------------------------------------------------------
+          # (B, layout_controller) right window 1180x1040: grow the narrow app window
+          # ---------------------------------------------------------------------------
+          sub('src/plugin/layout_controller.cpp',
+              '    long long lastLayerChange = -1;\n'
+              '\n'
+              '    AppWindow *appWindow() const { return reinterpret_cast<AppWindow *>(window.data()); }\n',
+              '    long long lastLayerChange = -1;\n'
+              '    qint64 nextNarrowTry = 0;\n'
+              '    int narrowTries = 0, narrowTargetH = 0;\n'
+              '\n'
+              '    // v8: QtCar gives the windowed app 1180x1020. Grow the app window upward\n'
+              '    // to 1180x1040 (top aligned with the full width presentation at y=60) so\n'
+              '    // the phone image fills the right window top-to-bottom. If the host\n'
+              '    // refuses, stop after a few attempts and keep the stock size.\n'
+              '    void fitNarrow() {\n'
+              '        if (presented || !content() || !center) return;\n'
+              '        AppWindow *app = appWindow();\n'
+              '        const QSize cur = app->contentRect().size();\n'
+              '        if (cur.width() != 1180) return;\n'
+              '        if (cur.height() == 1040) { narrowTries = 0; narrowTargetH = 0; return; }\n'
+              '        const qint64 now = clock.elapsed();\n'
+              '        if (now < nextNarrowTry || narrowTries >= 4) return;\n'
+              '        nextNarrowTry = now + 1500;\n'
+              '        ++narrowTries;\n'
+              '        const QRect frame = app->relativePositionRect(\n'
+              '            reinterpret_cast<DisplayView *>(center.data()));\n'
+              '        if (!frame.isValid()) {\n'
+              '            std::fputs("AllPlay: narrow window frame unavailable\\n", stderr);\n'
+              '            narrowTries = 4;\n'
+              '            return;\n'
+              '        }\n'
+              '        int header = narrowTargetH > cur.height() ? narrowTargetH - cur.height() : 0;\n'
+              '        if (header > 200) header = 0;\n'
+              '        narrowTargetH = 1040 + header;\n'
+              '        const QRect target(frame.x(), 60, 1180, narrowTargetH);\n'
+              '        std::fprintf(stderr, "AllPlay: narrow frame %dx%d at %d,%d -> %d,%d %dx%d (try %d)\\n",\n'
+              '                     cur.width(), cur.height(), frame.x(), frame.y(),\n'
+              '                     target.x(), target.y(), target.width(), target.height(), narrowTries);\n'
+              '        app->setFrame(target);\n'
+              '    }\n'
+              '\n'
+              '    AppWindow *appWindow() const { return reinterpret_cast<AppWindow *>(window.data()); }\n')
+          sub('src/plugin/layout_controller.cpp',
+              '    void apply(unsigned requestCode) {\n'
+              '        WindowState s = state();\n',
+              '    void apply(unsigned requestCode) {\n'
+              '        fitNarrow();\n'
+              '        WindowState s = state();\n')
+
+          print('v8 patches applied')
           PY
 
       - name: Add Siri long-press voice gesture in native steering mode
