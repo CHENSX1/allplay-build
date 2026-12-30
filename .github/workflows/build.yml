@@ -1,4 +1,4 @@
-name: Build allplay-tesla (v8 dock pair, split 1188x1000, right window 1180x1040, persisted switches, Canyon hotspot)
+name: Build allplay-tesla (v9 v8 layout + boot switches from prefs + supervisor in tarball)
 
 on:
   workflow_dispatch:
@@ -1510,6 +1510,34 @@ jobs:
           print('v5 native voice patches applied')
           PY
 
+      - name: v9 boot hotspots from prefs and ship supervisor
+        working-directory: src
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path('src/rootd/allplay_rootd.c')
+          s = p.read_text(encoding='utf-8')
+          old = (
+              '    share_requested = allplay_pref_int("sim_share", 1) != 0;\n'
+              '    next_switch_check = 0;\n'
+              '    if (allplay_pref_int("bluetooth", 1) == 0) apply_bluetooth_switch(false);\n'
+              '    if (allplay_pref_int("hotspot", 1) == 0) apply_hotspot_switch(false);\n'
+          )
+          new = (
+              '    share_requested = allplay_pref_int("sim_share", 1) != 0;\n'
+              '    next_switch_check = 0;\n'
+              '    // v9: prefs are authoritative at boot in both directions.\n'
+              '    if (allplay_pref_int("bluetooth", 1) == 0) apply_bluetooth_switch(false);\n'
+              '    else if (actual_bt == 0) apply_bluetooth_switch(true);\n'
+              '    if (allplay_pref_int("hotspot", 1) == 0) apply_hotspot_switch(false);\n'
+              '    else if (actual_hotspot != 1) apply_hotspot_switch(true);\n'
+          )
+          assert s.count(old) == 1, f'anchor count={s.count(old)}'
+          p.write_text(s.replace(old, new, 1), encoding='utf-8')
+          print('patched', p)
+          PY
+
       - name: Install build dependencies
         run: |
           sudo apt-get -o Acquire::Retries=2 update
@@ -1558,6 +1586,11 @@ jobs:
         run: |
           set -e
           cmake --install build/release --prefix dist/allplay-tesla
+          # v9: the upstream install set omits carplay-supervisor; ship it so
+          # its frame-size constants match the receiver and viewer binaries.
+          test -x build/release/bin/carplay-supervisor
+          cp -f build/release/bin/carplay-supervisor dist/allplay-tesla/bin/carplay-supervisor
+          chmod 755 dist/allplay-tesla/bin/carplay-supervisor
           tar -C dist -czf "$GITHUB_WORKSPACE/allplay-tesla-deploy.tar.gz" allplay-tesla
           sha256sum "$GITHUB_WORKSPACE/allplay-tesla-deploy.tar.gz"
 
