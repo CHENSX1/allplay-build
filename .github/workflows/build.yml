@@ -459,8 +459,16 @@ jobs:
               '            color(c, ink);\n'
               '            carplay_label(c, speed, w / 2, h / 2, 24, true);\n'
               '        }\n'
-              '        // Hidden buttons draw nothing; the 74% settings hot spot stays live.\n'
-              '        if (s->hide_toolbar) return;\n')
+              '        // Hidden buttons leave only a small dim gear: the way back into\n'
+              '        // settings must stay visible, the invisible hot spot was not enough.\n'
+              '        if (s->hide_toolbar) {\n'
+              '            int cx = w * DOCK_RIGHT_PERCENT / 100;\n'
+              '            color(c, ink);\n'
+              '            cairo_set_source_rgba(c, ((ink >> 16) & 255) / 255.,\n'
+              '                                  ((ink >> 8) & 255) / 255., (ink & 255) / 255., 0.45);\n'
+              '            gear_icon(c, cx, h / 2, .55);\n'
+              '            return;\n'
+              '        }\n')
 
           # 4) carplay_view.c: View fields
           sub('src/view/carplay_view.c',
