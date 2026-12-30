@@ -1586,10 +1586,12 @@ jobs:
         run: |
           set -e
           cmake --install build/release --prefix dist/allplay-tesla
-          # v9: the upstream install set omits carplay-supervisor; ship it so
-          # its frame-size constants match the receiver and viewer binaries.
-          test -x build/release/bin/carplay-supervisor
-          cp -f build/release/bin/carplay-supervisor dist/allplay-tesla/bin/carplay-supervisor
+          # v9: upstream retired the supervisor target and deletes any stale
+          # copy from dist; rebuild it from the patched source so its frame
+          # constants match the receiver and viewer binaries.
+          cc -O2 -std=c11 -Wall -Wextra -o build/carplay-supervisor \
+            src/supervisor/carplay_supervisor.c -I src/common
+          cp -f build/carplay-supervisor dist/allplay-tesla/bin/carplay-supervisor
           chmod 755 dist/allplay-tesla/bin/carplay-supervisor
           tar -C dist -czf "$GITHUB_WORKSPACE/allplay-tesla-deploy.tar.gz" allplay-tesla
           sha256sum "$GITHUB_WORKSPACE/allplay-tesla-deploy.tar.gz"
