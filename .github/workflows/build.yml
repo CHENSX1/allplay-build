@@ -1,4 +1,12 @@
-name: Build allplay-tesla (v11 stable 1180x1020 geometry + v10 waiting pages + prefs + supervisor)
+name: Build allplay-tesla (v12 pinned upstream + cache + traceable artifacts)
+
+# v12: one build per branch at a time; a new push cancels the stale run.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 on:
   workflow_dispatch:
@@ -10,19 +18,36 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
+      # v12: pin upstream to the commit the v6-v11 patches were verified
+      # against (3666d48, 2026-12-30). Bump this SHA manually after
+      # re-verifying every patch anchor against the new upstream state.
       - name: Checkout upstream source
         uses: actions/checkout@v4
         with:
           repository: XiaoMiku01/allplay-tesla
-          ref: main
+          ref: 3666d48a2ded4bfd5a31ab4e1c075f0a229d4d45
           path: src
           fetch-depth: 1
 
+      - name: Record upstream SHA
+        id: upstream
+        working-directory: src
+        run: |
+          sha=$(git rev-parse --short HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          {
+            echo "### allplay-tesla v12 build"
+            echo "- upstream commit: $sha"
+            echo "- patch level: v6-v11 series (v12 packaging)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # v12: this mirror is a single-commit archive; pin it so a force-push
+      # upstream can never silently change the headers we patch.
       - name: Checkout Qt 4.8.7 headers mirror
         uses: actions/checkout@v4
         with:
           repository: rochus-keller-archive/Qt-4.8.7
-          ref: master
+          ref: 26904c65d30eda951f84656d23bdf3953afd9a2b
           path: qt4
           fetch-depth: 1
 
@@ -1611,8 +1636,10 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get -o Acquire::Retries=2 update
+          # v12: g++/cmake/make/pkg-config/curl/openssl/python3 are
+          # preinstalled on the ubuntu-24.04 runner image; keep only the
+          # dev libraries and daemons that are not.
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            g++ cmake make pkg-config curl ca-certificates openssl \
             libssl-dev libbluetooth-dev libdbus-1-dev dbus-daemon libavformat-dev \
             libexpat1-dev libcurl4-openssl-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
             libva-dev libasound2-dev libopus-dev libcairo2-dev libx11-dev libxcb1-dev \
@@ -1641,15 +1668,24 @@ jobs:
           EOF
           grep QT_VERSION_STR "$GITHUB_WORKSPACE/qt4/include/QtCore/qglobal.h"
 
+      # v12: build-ffmpeg.sh skips itself when libavformat.a already exists,
+      # so caching this directory skips the 15 MB download + compile on
+      # repeat runs. Key follows the script that defines the build.
+      - name: Cache FFmpeg static libavformat
+        uses: actions/cache@v4
+        with:
+          path: src/third_party/ffmpeg
+          key: ffmpeg-6.1.5-${{ hashFiles('src/scripts/build-ffmpeg.sh') }}
+
       - name: Build FFmpeg static libavformat
         working-directory: src
-        run: ./scripts/build-ffmpeg.sh --native --jobs 4
+        run: ./scripts/build-ffmpeg.sh --native --jobs "$(nproc)"
 
       - name: Build allplay-tesla
         working-directory: src
         env:
           QT4_INCLUDE: ${{ github.workspace }}/qt4/include
-        run: ./scripts/build.sh --native --jobs 4
+        run: ./scripts/build.sh --native --jobs "$(nproc)"
 
       - name: Package deploy tarball
         working-directory: src
@@ -1663,13 +1699,37 @@ jobs:
             src/supervisor/carplay_supervisor.c -I src/common
           cp -f build/carplay-supervisor dist/allplay-tesla/bin/carplay-supervisor
           chmod 755 dist/allplay-tesla/bin/carplay-supervisor
+          # v12: stamp the deployed tree so the car can be diagnosed later.
+          printf 'upstream=%s\npatch_level=v12 (v6-v11 series)\nbuilt=%s\n' \
+            "${{ steps.upstream.outputs.sha }}" "$(date -u +%FT%Z)" \
+            > dist/allplay-tesla/BUILD_INFO.txt
           tar -C dist -czf "$GITHUB_WORKSPACE/allplay-tesla-deploy.tar.gz" allplay-tesla
-          sha256sum "$GITHUB_WORKSPACE/allplay-tesla-deploy.tar.gz"
+          {
+            echo "## Deploy tarball"
+            echo '```'
+            sha256sum "$GITHUB_WORKSPACE/allplay-tesla-deploy.tar.gz"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
+      # v12: artifact name carries the upstream SHA + run number so builds
+      # stay distinguishable when downloaded at different times.
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: allplay-tesla-deploy
+          name: allplay-tesla-deploy-${{ steps.upstream.outputs.sha }}-run${{ github.run_number }}
           path: allplay-tesla-deploy.tar.gz
-          retention-days: 7
+          retention-days: 30
           if-no-files-found: error
+
+      # v12: keep build diagnostics when any step fails, to tell a failed
+      # patch anchor apart from a compile error.
+      - name: Upload diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-run${{ github.run_number }}
+          path: |
+            src/build/**/*.log
+            src/build/CMakeCache.txt
+          if-no-files-found: ignore
+          retention-days: 7
