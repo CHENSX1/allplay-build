@@ -1,4 +1,4 @@
-name: Build allplay-tesla (v12 pinned upstream + cache + traceable artifacts)
+name: Build allplay-tesla (v13 pinned upstream + cache + DataValue probe)
 
 # v12: one build per branch at a time; a new push cancels the stale run.
 concurrency:
@@ -1633,6 +1633,214 @@ jobs:
               '        WindowState s = state();\n')
           PY
 
+      - name: v13 probe QtCar DataValues for USB media / lyrics
+        working-directory: src
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path('src/plugin/qtcar_inputs.cpp')
+          s = p.read_text(encoding='utf-8')
+
+          def once(text, old, new, label):
+              c = text.count(old)
+              assert c == 1, f'anchor count={c} for {label}'
+              return text.replace(old, new, 1)
+
+          s = once(s,
+              '#include <chrono>\n'
+              '#include <cmath>\n'
+              '#include <cstdio>\n'
+              '#include <string_view>\n',
+              '#include <chrono>\n'
+              '#include <cmath>\n'
+              '#include <cstddef>\n'
+              '#include <cstdio>\n'
+              '#include <cstring>\n'
+              '#include <set>\n'
+              '#include <string>\n'
+              '#include <string_view>\n'
+              '#include <QtCore/QByteArray>\n'
+              '#include <QtCore/QString>\n', 'includes')
+
+          probe = r'''
+          // v13: discover QtCar DataValue names for USB media / lyrics status.
+          // The 2026.26.200.11 media model is undocumented, so scan the host
+          // executable and its loaded shared objects for DataValue-style
+          // identifiers and query each through the ABI readQtCarValue() uses.
+          struct ValueProbe {
+              std::set<std::string> names;
+              std::set<std::string> files;
+              bool scanned = false;
+              unsigned runs = 0;
+
+              static bool upper(char c) { return c >= 'A' && c <= 'Z'; }
+              static bool ident(char c) {
+                  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                         (c >= '0' && c <= '9') || c == '_';
+              }
+              static void collect(const char *d, size_t len, std::set<std::string> &out) {
+                  size_t i = 0;
+                  while (i < len) {
+                      if (!upper(d[i])) { ++i; continue; }
+                      size_t p = i;
+                      while (p < len && upper(d[p])) ++p;
+                      const size_t prefix = p - i;
+                      if (prefix < 2 || prefix > 6 || p >= len || d[p] != '_') {
+                          i = p > i ? p : i + 1;
+                          continue;
+                      }
+                      size_t q = p + 1;
+                      while (q < len && ident(d[q])) ++q;
+                      const size_t total = q - i;
+                      bool lower = false;
+                      if (total >= 7 && total <= 96) {
+                          for (size_t k = p + 1; k < q; ++k)
+                              if (d[k] >= 'a' && d[k] <= 'z') { lower = true; break; }
+                      }
+                      if (lower && out.size() < 40000) out.insert(std::string(d + i, total));
+                      i = q > i ? q : i + 1;
+                  }
+              }
+              void scanFile(const char *path) {
+                  if (!path || !path[0] || !files.insert(path).second || files.size() > 32) return;
+                  std::FILE *f = std::fopen(path, "rb");
+                  if (!f) return;
+                  char buf[65536];
+                  std::string tail;
+                  size_t bytes = 0, n;
+                  while (bytes < 64u * 1024u * 1024u &&
+                         (n = std::fread(buf, 1, sizeof buf, f)) > 0) {
+                      bytes += n;
+                      std::string chunk;
+                      chunk.reserve(tail.size() + n);
+                      chunk.append(tail).append(buf, n);
+                      const size_t keep = chunk.size() > 96 ? 96 : chunk.size();
+                      tail.assign(chunk.data() + chunk.size() - keep, keep);
+                      collect(chunk.data(), chunk.size() - keep, names);
+                  }
+                  std::fclose(f);
+              }
+              void scanHost() {
+                  scanFile("/proc/self/exe");
+                  if (std::FILE *m = std::fopen("/proc/self/maps", "r")) {
+                      char line[1024];
+                      while (std::fgets(line, sizeof line, m)) {
+                          const char *p = std::strchr(line, '/');
+                          if (!p || !std::strstr(p, ".so")) continue;
+                          char path[512];
+                          size_t len = 0;
+                          while (p[len] && p[len] != '\n' && len + 1 < sizeof path) {
+                              path[len] = p[len]; ++len;
+                          }
+                          path[len] = '\0';
+                          scanFile(path);
+                      }
+                      std::fclose(m);
+                  }
+                  // Known QtCar media/volume values, kept even if scanning fails.
+                  static const char *extra[] = {
+                      "GUI_audioVolume", "GUI_navAudioVolume", "GUI_muteAudioRequest",
+                      "GUI_muteNavVolume", "GUI_mediaVolume", "GUI_mediaPlaybackState",
+                      "GUI_mediaTrackName", "GUI_mediaTrackTitle", "GUI_mediaArtist",
+                      "GUI_mediaAlbum", "GUI_mediaPosition", "GUI_mediaDuration",
+                      "GUI_mediaSource", "GUI_playbackPosition", "GUI_playbackTime",
+                      "VAPI_mediaState", "VAPI_mediaSource", "VAPI_mediaTrackName",
+                      "VAPI_mediaPosition", "VAPI_mediaDuration", "VAPI_audioVolume"
+                  };
+                  for (size_t i = 0; i < sizeof extra / sizeof extra[0]; ++i)
+                      names.insert(extra[i]);
+                  scanned = true;
+              }
+              static bool isMedia(const std::string &n) {
+                  std::string lower;
+                  lower.reserve(n.size());
+                  for (size_t i = 0; i < n.size(); ++i) {
+                      const char c = n[i];
+                      lower.push_back(c >= 'A' && c <= 'Z' ? char(c + 32) : c);
+                  }
+                  static const char *keys[] = {
+                      "media", "track", "play", "song", "audio", "music", "volume",
+                      "nav", "usb", "album", "artist", "title", "position", "duration",
+                      "lyric", "elapsed", "progress", "mute", "source", "playlist"
+                  };
+                  for (size_t i = 0; i < sizeof keys / sizeof keys[0]; ++i)
+                      if (lower.find(keys[i]) != std::string::npos) return true;
+                  return false;
+              }
+              void run() {
+                  ++runs;
+                  if (!scanned) scanHost();
+                  std::FILE *out = std::fopen("/tmp/allplay-tesla/phone-state/vapi-probe.txt", "w");
+                  unsigned hits = 0, mediaHits = 0;
+                  if (out) std::fprintf(out, "AllPlay VAPI probe v13 files=%zu candidates=%zu run=%u\n",
+                                        files.size(), names.size(), runs);
+                  for (std::set<std::string>::const_iterator it = names.begin();
+                       it != names.end(); ++it) {
+                      const char *origin = nullptr;
+                      QObject *obj = findQtCarValue(it->c_str(), &origin);
+                      if (!obj || !origin || !std::strcmp(origin, "missing")) continue;
+                      ++hits;
+                      const bool media = isMedia(*it);
+                      if (media) ++mediaHits;
+                      const char *issue = nullptr;
+                      const QVariant v = readQtCarValue(it->c_str(), &issue);
+                      const char *type = !v.isValid() ? "invalid"
+                          : v.type() == QVariant::Bool ? "bool"
+                          : v.type() == QVariant::Int ? "int"
+                          : v.type() == QVariant::UInt ? "uint"
+                          : v.type() == QVariant::Double ? "double"
+                          : v.type() == QVariant::String ? "string"
+                          : v.typeName();
+                      const QByteArray text = v.toString().toUtf8();
+                      if (out)
+                          std::fprintf(out, "%s%-64s origin=%-8s issue=%-16s type=%-10s value=%s\n",
+                                       media ? "[MEDIA] " : "        ", it->c_str(), origin,
+                                       issue ? issue : "none", type, text.constData());
+                      if (media && mediaHits <= 60)
+                          std::fprintf(stderr, "AllPlay VAPI probe %-64s origin=%-8s "
+                                       "issue=%-16s type=%-10s value=%s\n",
+                                       it->c_str(), origin, issue ? issue : "none",
+                                       type, text.constData());
+                  }
+                  if (out) std::fclose(out);
+                  std::fprintf(stderr, "AllPlay VAPI probe v13 files=%zu candidates=%zu "
+                               "hits=%u media_hits=%u\n",
+                               files.size(), names.size(), hits, mediaHits);
+              }
+          };
+          '''
+
+          s = once(s, 'class QtCarInputs final : public QObject {\n',
+                   probe + 'class QtCarInputs final : public QObject {\n', 'probe struct')
+
+          s = once(s,
+              '    GpsTrace gpsTrace;\n'
+              '    VehicleTrace vehicleTrace;\n',
+              '    GpsTrace gpsTrace;\n'
+              '    VehicleTrace vehicleTrace;\n'
+              '    ValueProbe valueProbe;\n'
+              '    unsigned probeTicks = 0;\n', 'probe members')
+
+          s = once(s,
+              '        std::fputs("AllPlay GPS view diagnostics=v26 source=LOC_geoLat/Lon motion=1 ev=1 calls=1\\n", stderr);\n',
+              '        std::fputs("AllPlay GPS view diagnostics=v26 source=LOC_geoLat/Lon motion=1 ev=1 calls=1\\n", stderr);\n'
+              '        std::fputs("AllPlay VAPI probe=v13\\n", stderr);\n', 'probe banner')
+
+          s = once(s,
+              '        // expects the up/down scroll to adjust the current media volume.\n'
+              '        if (captured)\n'
+              '            setSteeringConnected(steering, true, false, host.phoneState(), voiceOnly);\n',
+              '        // expects the up/down scroll to adjust the current media volume.\n'
+              '        if (captured)\n'
+              '            setSteeringConnected(steering, true, false, host.phoneState(), voiceOnly);\n'
+              '        // v13: probe the DataValue registry once at ~2s, then every 30s.\n'
+              '        if (++probeTicks == 40 || probeTicks % 600 == 0) valueProbe.run();\n', 'probe trigger')
+
+          p.write_text(s, encoding='utf-8')
+          print('v13 DataValue probe patched', p)
+          PY
+
       - name: Install build dependencies
         run: |
           sudo apt-get -o Acquire::Retries=2 update
@@ -1700,7 +1908,7 @@ jobs:
           cp -f build/carplay-supervisor dist/allplay-tesla/bin/carplay-supervisor
           chmod 755 dist/allplay-tesla/bin/carplay-supervisor
           # v12: stamp the deployed tree so the car can be diagnosed later.
-          printf 'upstream=%s\npatch_level=v12 (v6-v11 series)\nbuilt=%s\n' \
+          printf 'upstream=%s\npatch_level=v13 (v6-v11 series + v13 DataValue probe)\nbuilt=%s\n' \
             "${{ steps.upstream.outputs.sha }}" "$(date -u +%FT%Z)" \
             > dist/allplay-tesla/BUILD_INFO.txt
           tar -C dist -czf "$GITHUB_WORKSPACE/allplay-tesla-deploy.tar.gz" allplay-tesla
