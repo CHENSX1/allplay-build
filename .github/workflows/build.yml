@@ -2218,8 +2218,8 @@ jobs:
                   if (eol == std::string::npos) eol = text.size();
                   std::string line = trim(text.substr(pos, eol - pos));
                   pos = eol + 1;
-                  if (line.size() >= 10 && !line.compare(0, 9, "[offset:")) {
-                      offsetMs = std::atoi(line.c_str() + 9);
+                  if (line.size() >= 8 && !line.compare(0, 8, "[offset:")) {
+                      offsetMs = std::atoi(line.c_str() + 8);
                       continue;
                   }
                   if (line.empty() || line[0] != '[') continue;
@@ -2305,7 +2305,7 @@ jobs:
               }
               cairo_set_source_rgb(c, r, g, b);
               cairo_move_to(c, x - ext.width / 2 - ext.x_bearing, y - ext.height / 2 - ext.y_bearing);
-              cairo_show_text(c, text);
+              cairo_show_text(c, text.c_str());
               cairo_new_path(c);
           }
 
