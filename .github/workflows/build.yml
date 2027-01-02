@@ -1,4 +1,4 @@
-name: Build allplay-tesla (v13 pinned upstream + cache + DataValue probe)
+name: Build allplay-tesla (v14 pinned upstream + cache + lyrics toggle)
 
 # v12: one build per branch at a time; a new push cancels the stale run.
 concurrency:
@@ -1841,6 +1841,145 @@ jobs:
           print('v13 DataValue probe patched', p)
           PY
 
+      - name: v14 lyrics toggle button (dock one-tap + settings switch)
+        working-directory: src
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def sub(path, old, new):
+              p = Path(path)
+              s = p.read_text(encoding='utf-8')
+              c = s.count(old)
+              assert c == 1, f'anchor count={c} in {path}:\n{old[:240]}'
+              p.write_text(s.replace(old, new, 1), encoding='utf-8')
+              print('patched', path)
+
+          # settings.h: action and persisted state
+          sub('src/view/settings.h',
+              '    SETTINGS_HIDE_TOOLBAR,\n',
+              '    SETTINGS_HIDE_TOOLBAR, SETTINGS_LYRICS,\n')
+          sub('src/view/settings.h',
+              '    int speed_kmh; // dock speed readout in km/h, negative when unknown\n',
+              '    int speed_kmh; // dock speed readout in km/h, negative when unknown\n'
+              '    bool lyrics; // USB lyrics overlay switch, persisted in ~/.allplay_prefs\n')
+
+          # settings.c: advanced page grows one row for the lyrics switch
+          sub('src/view/settings.c',
+              '    return ADVANCED_ROW_H * (s->native ? 7 : 2) + hotspot_info_height(s);\n',
+              '    return ADVANCED_ROW_H * (s->native ? 8 : 2) + hotspot_info_height(s);\n')
+          sub('src/view/settings.c',
+              '    if (y < 7 * ADVANCED_ROW_H) return SETTINGS_HIDE_TOOLBAR;\n'
+              '    return SETTINGS_DISABLED;\n'
+              '}\n',
+              '    if (y < 7 * ADVANCED_ROW_H) return SETTINGS_HIDE_TOOLBAR;\n'
+              '    if (y < 8 * ADVANCED_ROW_H) return SETTINGS_LYRICS;\n'
+              '    return SETTINGS_DISABLED;\n'
+              '}\n')
+
+          # settings.c: independent action so the Dock button works with settings closed
+          sub('src/view/settings.c',
+              '    case SETTINGS_GEOFENCE:\n'
+              '        if (!s->native || !s->open || searching(s) || s->confirm_id[0]) break;\n'
+              '        s->geofence = !s->geofence;\n'
+              '        break;\n',
+              '    case SETTINGS_GEOFENCE:\n'
+              '        if (!s->native || !s->open || searching(s) || s->confirm_id[0]) break;\n'
+              '        s->geofence = !s->geofence;\n'
+              '        break;\n'
+              '    case SETTINGS_LYRICS:\n'
+              '        // One tap from the Dock or the advanced settings row toggles lyrics.\n'
+              '        // carplay_view.c persists the change for the next boot.\n'
+              '        s->lyrics = !s->lyrics;\n'
+              '        break;\n')
+
+          # settings.c: Dock left blank area is the one-tap lyrics button
+          sub('src/view/settings.c',
+              '            // Settings stays live even while the buttons are hidden.\n'
+              '            if (x >= right - DOCK_HIT && x < right + DOCK_HIT) return SETTINGS_OPEN;\n'
+              '            // v8: the width button is the pair partner just left of settings.\n',
+              '            // Settings stays live even while the buttons are hidden.\n'
+              '            if (x >= right - DOCK_HIT && x < right + DOCK_HIT) return SETTINGS_OPEN;\n'
+              '            // v14: one-tap lyrics toggle in the free left Dock area.\n'
+              '            {\n'
+              '                const int left = bar->w * DOCK_LEFT_PERCENT / 100;\n'
+              '                if (x >= left - DOCK_HIT && x < left + DOCK_HIT) return SETTINGS_LYRICS;\n'
+              '            }\n'
+              '            // v8: the width button is the pair partner just left of settings.\n')
+
+          # settings.c: draw the Dock button (always visible; blue when enabled)
+          sub('src/view/settings.c',
+              '        // Hidden buttons leave only a small dim gear: the way back into\n'
+              '        // settings must stay visible, the invisible hot spot was not enough.\n',
+              '        // v14: Dock lyrics switch, always visible for one-tap access.\n'
+              '        {\n'
+              '            int lx = w * DOCK_LEFT_PERCENT / 100;\n'
+              '            color(c, s->lyrics ? 0x55d6ff : ink);\n'
+              '            cairo_set_line_width(c, 2.5);\n'
+              '            cairo_move_to(c, lx - 16, h / 2 - 20);\n'
+              '            cairo_line_to(c, lx + 16, h / 2 - 20);\n'
+              '            cairo_move_to(c, lx - 16, h / 2 - 12);\n'
+              '            cairo_line_to(c, lx + 10, h / 2 - 12);\n'
+              '            cairo_move_to(c, lx - 16, h / 2 - 4);\n'
+              '            cairo_line_to(c, lx + 14, h / 2 - 4);\n'
+              '            cairo_stroke(c);\n'
+              '            carplay_label(c, "歌词", lx, h / 2 + 19, 19, true);\n'
+              '        }\n'
+              '        // Hidden buttons leave only a small dim gear: the way back into\n'
+              '        // settings must stay visible, the invisible hot spot was not enough.\n')
+
+          # settings.c: advanced page row
+          sub('src/view/settings.c',
+              'static void draw_hide_toolbar(cairo_t *c, const AllPlaySettings *s, int y) {\n',
+              'static void draw_lyrics(cairo_t *c, const AllPlaySettings *s, int y) {\n'
+              '    begin_advanced_icon(c, y);\n'
+              '    cairo_set_line_width(c, 2.5);\n'
+              '    cairo_move_to(c, -16, -11); cairo_line_to(c, 16, -11);\n'
+              '    cairo_move_to(c, -16, 0);   cairo_line_to(c, 10, 0);\n'
+              '    cairo_move_to(c, -16, 11);  cairo_line_to(c, 14, 11);\n'
+              '    cairo_stroke(c);\n'
+              '    cairo_restore(c);\n'
+              '    label(c, "显示歌词", 188, y - 13, 30, true, INK);\n'
+              '    label(c, "Dock 左侧「歌词」按钮可一键开关，状态开机自动恢复", 188, y + 18, 21, false, SECONDARY);\n'
+              '    draw_switch(c, y, s->lyrics);\n'
+              '}\n'
+              '\n'
+              'static void draw_hide_toolbar(cairo_t *c, const AllPlaySettings *s, int y) {\n')
+          sub('src/view/settings.c',
+              '    draw_hide_toolbar(c, s, top + ADVANCED_ROW_H/2);\n'
+              '}\n',
+              '    draw_hide_toolbar(c, s, top + ADVANCED_ROW_H/2);\n'
+              '    top += ADVANCED_ROW_H;\n'
+              '    divider(c, top);\n'
+              '    draw_lyrics(c, s, top + ADVANCED_ROW_H/2);\n'
+              '}\n')
+
+          # carplay_view.c: restore at boot, persist on toggle
+          sub('src/view/carplay_view.c',
+              '        const bool hide_toolbar = v->settings.hide_toolbar;\n'
+              '        settings_activate(&v->settings, hit);\n',
+              '        const bool hide_toolbar = v->settings.hide_toolbar;\n'
+              '        const bool lyrics = v->settings.lyrics;\n'
+              '        settings_activate(&v->settings, hit);\n')
+          sub('src/view/carplay_view.c',
+              '        if (hide_toolbar != v->settings.hide_toolbar)\n'
+              '            allplay_pref_set("hide_toolbar", v->settings.hide_toolbar ? 1 : 0);\n'
+              '        update_overlay(v);\n',
+              '        if (hide_toolbar != v->settings.hide_toolbar)\n'
+              '            allplay_pref_set("hide_toolbar", v->settings.hide_toolbar ? 1 : 0);\n'
+              '        if (lyrics != v->settings.lyrics)\n'
+              '            allplay_pref_set("lyrics", v->settings.lyrics ? 1 : 0);\n'
+              '        update_overlay(v);\n')
+          sub('src/view/carplay_view.c',
+              '        v.settings.hide_toolbar =\n'
+              '            allplay_pref_int("hide_toolbar", x_hide ? xv_hide != 0 : true) != 0;\n',
+              '        v.settings.hide_toolbar =\n'
+              '            allplay_pref_int("hide_toolbar", x_hide ? xv_hide != 0 : true) != 0;\n'
+              '        v.settings.lyrics = allplay_pref_int("lyrics", 0) != 0;\n')
+
+          print('v14 lyrics toggle patched')
+          PY
+
       - name: Install build dependencies
         run: |
           sudo apt-get -o Acquire::Retries=2 update
@@ -1908,7 +2047,7 @@ jobs:
           cp -f build/carplay-supervisor dist/allplay-tesla/bin/carplay-supervisor
           chmod 755 dist/allplay-tesla/bin/carplay-supervisor
           # v12: stamp the deployed tree so the car can be diagnosed later.
-          printf 'upstream=%s\npatch_level=v13 (v6-v11 series + v13 DataValue probe)\nbuilt=%s\n' \
+          printf 'upstream=%s\npatch_level=v14 (v6-v11 series + v13 probe + v14 lyrics toggle)\nbuilt=%s\n' \
             "${{ steps.upstream.outputs.sha }}" "$(date -u +%FT%Z)" \
             > dist/allplay-tesla/BUILD_INFO.txt
           tar -C dist -czf "$GITHUB_WORKSPACE/allplay-tesla-deploy.tar.gz" allplay-tesla
