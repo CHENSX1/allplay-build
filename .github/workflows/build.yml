@@ -1,4 +1,4 @@
-name: Build allplay-tesla (v14 pinned upstream + cache + lyrics toggle)
+name: Build allplay-tesla (v15 pinned upstream + right-pane USB lyrics page)
 
 # v12: one build per branch at a time; a new push cancels the stale run.
 concurrency:
@@ -1980,6 +1980,551 @@ jobs:
           print('v14 lyrics toggle patched')
           PY
 
+      - name: v15 right-pane USB lyrics page + media state bridge
+        working-directory: src
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def sub(path, old, new):
+              p = Path(path)
+              s = p.read_text(encoding='utf-8')
+              c = s.count(old)
+              assert c == 1, f'anchor count={c} in {path}:\n{old[:240]}'
+              p.write_text(s.replace(old, new, 1), encoding='utf-8')
+              print('patched', path)
+
+          # 1. New header-only renderer for the right-hand lyrics page.
+          lyrics_header = r'''#pragma once
+
+          // v15: USB lyrics page for the right-hand pane. Displayed whenever the v14
+          // lyrics switch is on and CarPlay is not projecting; the receiver's normal
+          // video path takes over automatically as soon as navigation starts.
+          // Reads embedded ID3v2 USLT lyrics from the USB file or a sibling .lrc file,
+          // synchronized through the small media-state bridge written by the plugin.
+
+          #include <cairo.h>
+          #include <algorithm>
+          #include <cstdint>
+          #include <cstdio>
+          #include <cstdlib>
+          #include <cstring>
+          #include <ctime>
+          #include <string>
+          #include <vector>
+          #include <sys/stat.h>
+
+          namespace allplay::lyrics {
+
+          struct Line {
+              double t;
+              std::string text;
+          };
+
+          struct Media {
+              std::string file, title, artist;
+              double position = -1, duration = -1;
+              bool valid = false;
+          };
+
+          static inline const char *prefsPath() {
+              const char *p = std::getenv("ALLPLAY_PREFS");
+              return p && *p ? p : "/home/tesla/.allplay_prefs";
+          }
+
+          static inline const char *statePath() {
+              const char *p = std::getenv("ALLPLAY_MEDIA_STATE");
+              return p && *p ? p : "/tmp/allplay-tesla/phone-state/media-state.txt";
+          }
+
+          static inline bool enabled() {
+              std::FILE *f = std::fopen(prefsPath(), "r");
+              if (!f) return false;
+              char line[256];
+              bool on = false;
+              while (std::fgets(line, sizeof line, f)) {
+                  if (!std::strncmp(line, "lyrics=", 7)) {
+                      on = std::atoi(line + 7) != 0;
+                      break;
+                  }
+              }
+              std::fclose(f);
+              return on;
+          }
+
+          static inline std::string trim(const std::string &s) {
+              size_t a = 0, b = s.size();
+              if (b >= 3 && (unsigned char)s[0] == 0xEF && (unsigned char)s[1] == 0xBB &&
+                  (unsigned char)s[2] == 0xBF) a = 3;
+              while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+              while (b > a && (s[b-1] == ' ' || s[b-1] == '\t' || s[b-1] == '\r' || s[b-1] == '\n')) --b;
+              return s.substr(a, b - a);
+          }
+
+          static inline double parseSeconds(const std::string &s) {
+              const std::string t = trim(s);
+              if (t.empty()) return -1;
+              if (t.find(':') != std::string::npos) {
+                  double v = 0;
+                  const char *p = t.c_str();
+                  while (*p) {
+                      char *e = nullptr;
+                      const double n = std::strtod(p, &e);
+                      if (e == p) break;
+                      v = v * 60 + n;
+                      p = *e == ':' ? e + 1 : e;
+                  }
+                  return v;
+              }
+              char *e = nullptr;
+              const double n = std::strtod(t.c_str(), &e);
+              if (e == t.c_str()) return -1;
+              return n > 100000 ? n / 1000.0 : n;
+          }
+
+          static inline Media readMedia() {
+              Media m;
+              std::FILE *f = std::fopen(statePath(), "r");
+              if (!f) return m;
+              char line[1024];
+              while (std::fgets(line, sizeof line, f)) {
+                  const char *eq = std::strchr(line, '=');
+                  if (!eq) continue;
+                  const std::string key = trim(std::string(line, eq - line));
+                  const std::string val = trim(std::string(eq + 1));
+                  if (key == "file" || key == "path") m.file = val;
+                  else if (key == "title" || key == "track") m.title = val;
+                  else if (key == "artist") m.artist = val;
+                  else if (key == "position" || key == "time" || key == "elapsed") m.position = parseSeconds(val);
+                  else if (key == "duration" || key == "length") m.duration = parseSeconds(val);
+              }
+              std::fclose(f);
+              m.valid = !m.file.empty() || !m.title.empty();
+              return m;
+          }
+
+          static inline void appendUtf8(std::string &out, uint32_t cp) {
+              if (cp <= 0x7F) out.push_back(char(cp));
+              else if (cp <= 0x7FF) {
+                  out.push_back(char(0xC0 | (cp >> 6)));
+                  out.push_back(char(0x80 | (cp & 0x3F)));
+              } else if (cp <= 0xFFFF) {
+                  out.push_back(char(0xE0 | (cp >> 12)));
+                  out.push_back(char(0x80 | ((cp >> 6) & 0x3F)));
+                  out.push_back(char(0x80 | (cp & 0x3F)));
+              } else {
+                  out.push_back(char(0xF0 | (cp >> 18)));
+                  out.push_back(char(0x80 | ((cp >> 12) & 0x3F)));
+                  out.push_back(char(0x80 | ((cp >> 6) & 0x3F)));
+                  out.push_back(char(0x80 | (cp & 0x3F)));
+              }
+          }
+
+          static inline std::string decodeText(const char *p, size_t len, int enc) {
+              std::string out;
+              if (enc == 1 || enc == 2) { // UTF-16 with BOM, big or little endian
+                  bool big = enc == 2 ||
+                             (len >= 2 && (unsigned char)p[0] == 0xFE && (unsigned char)p[1] == 0xFF);
+                  size_t i = (enc == 2 || (len >= 2 && ((unsigned char)p[0] == 0xFE ||
+                              (unsigned char)p[0] == 0xFF))) ? 2 : 0;
+                  for (; i + 1 < len; i += 2) {
+                      const uint32_t u = big ? ((uint32_t)(unsigned char)p[i] << 8) | (unsigned char)p[i+1]
+                                             : ((uint32_t)(unsigned char)p[i+1] << 8) | (unsigned char)p[i];
+                      if (u >= 0xD800 && u <= 0xDBFF && i + 3 < len) {
+                          const uint32_t lo = big ? ((uint32_t)(unsigned char)p[i+2] << 8) | (unsigned char)p[i+3]
+                                                  : ((uint32_t)(unsigned char)p[i+3] << 8) | (unsigned char)p[i+2];
+                          if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                              appendUtf8(out, 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00));
+                              i += 2;
+                              continue;
+                          }
+                      }
+                      appendUtf8(out, u);
+                  }
+                  return out;
+              }
+              if (enc == 0) { // ISO-8859-1
+                  for (size_t i = 0; i < len; ++i) appendUtf8(out, (unsigned char)p[i]);
+                  return out;
+              }
+              out.assign(p, len);
+              return out;
+          }
+
+          static inline std::string readAll(const std::string &path, size_t limit) {
+              std::FILE *f = std::fopen(path.c_str(), "rb");
+              if (!f) return {};
+              std::string s;
+              char buf[8192];
+              size_t n;
+              while (s.size() < limit && (n = std::fread(buf, 1, sizeof buf, f)) > 0)
+                  s.append(buf, n > limit - s.size() ? limit - s.size() : n);
+              std::fclose(f);
+              return s;
+          }
+
+          static inline uint32_t be32(const char *p, bool synchsafe) {
+              if (synchsafe)
+                  return ((uint32_t)(unsigned char)p[0] << 21) | ((uint32_t)(unsigned char)p[1] << 14) |
+                         ((uint32_t)(unsigned char)p[2] << 7) | (unsigned char)p[3];
+              return ((uint32_t)(unsigned char)p[0] << 24) | ((uint32_t)(unsigned char)p[1] << 16) |
+                     ((uint32_t)(unsigned char)p[2] << 8) | (unsigned char)p[3];
+          }
+
+          // Extract the first ID3v2 USLT frame (unsynchronisation / compression ignored,
+          // which is what common taggers produce).
+          static inline std::string readId3Uslt(const std::string &path) {
+              const std::string raw = readAll(path, 4u * 1024u * 1024u);
+              if (raw.size() < 20 || std::memcmp(raw.data(), "ID3", 3)) return {};
+              const bool v24 = (unsigned char)raw[3] >= 4;
+              const uint32_t tagSize = be32(raw.data() + 6, true);
+              const size_t end = 10 + std::min<size_t>(tagSize, raw.size() - 10);
+              size_t p = 10;
+              while (p + 10 <= end) {
+                  if (!raw[p] && !raw[p+1] && !raw[p+2] && !raw[p+3]) break;
+                  const uint32_t frameSize = be32(raw.data() + p + 4, v24);
+                  const size_t body = p + 10;
+                  if (frameSize > end - body) break;
+                  if (!std::memcmp(raw.data() + p, "USLT", 4) && frameSize >= 5) {
+                      const int enc = (unsigned char)raw[body];
+                      size_t q = body + 4; // encoding + 3-byte language
+                      const size_t stop = body + frameSize;
+                      if (enc == 1 || enc == 2) {
+                          while (q + 1 < stop && !(!raw[q] && !raw[q+1])) q += 2;
+                          q += 2;
+                      } else {
+                          while (q < stop && raw[q]) ++q;
+                          if (q < stop) ++q;
+                      }
+                      if (q < stop) return decodeText(raw.data() + q, stop - q, enc);
+                  }
+                  p = body + frameSize;
+              }
+              return {};
+          }
+
+          static inline std::string siblingLrc(const std::string &file) {
+              const size_t dot = file.find_last_of('.');
+              const size_t slash = file.find_last_of('/');
+              if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) return {};
+              return file.substr(0, dot) + ".lrc";
+          }
+
+          static inline void parseLrc(const std::string &text, std::vector<Line> &lines) {
+              int offsetMs = 0;
+              size_t pos = 0;
+              while (pos < text.size()) {
+                  size_t eol = text.find('\n', pos);
+                  if (eol == std::string::npos) eol = text.size();
+                  std::string line = trim(text.substr(pos, eol - pos));
+                  pos = eol + 1;
+                  if (line.size() >= 10 && !line.compare(0, 9, "[offset:")) {
+                      offsetMs = std::atoi(line.c_str() + 9);
+                      continue;
+                  }
+                  if (line.empty() || line[0] != '[') continue;
+                  double stamp = -1;
+                  size_t close = 0;
+                  while (close < line.size() && line[close] == '[') {
+                      const size_t end = line.find(']', close);
+                      if (end == std::string::npos) break;
+                      const std::string tag = line.substr(close + 1, end - close - 1);
+                      bool timed = tag.size() >= 4 && tag[0] >= '0' && tag[0] <= '9' &&
+                                   tag[1] >= '0' && tag[1] <= '9' && tag[2] == ':';
+                      if (timed) {
+                          const double t = parseSeconds(tag);
+                          if (t >= 0) stamp = t;
+                      }
+                      close = end + 1;
+                  }
+                  if (stamp < 0 || close >= line.size()) continue;
+                  const std::string words = trim(line.substr(close));
+                  if (!words.empty()) lines.push_back({stamp - offsetMs / 1000.0, words});
+              }
+              for (size_t i = 1; i < lines.size(); ++i)
+                  if (lines[i].t < lines[i-1].t) {
+                      lines.clear();
+                      return;
+                  }
+          }
+
+          struct Cache {
+              std::string key;
+              std::vector<Line> lines;
+          };
+
+          static inline const std::vector<Line> &loadLyrics(const Media &m, Cache &cache) {
+              std::string key;
+              struct stat st{};
+              if (!m.file.empty() && ::stat(m.file.c_str(), &st) == 0) {
+                  char buf[128];
+                  std::snprintf(buf, sizeof buf, ":%lld:%lld", (long long)st.st_mtime, (long long)st.st_size);
+                  key = m.file + buf;
+              }
+              if (!key.empty() && key == cache.key) return cache.lines;
+              cache.key = key;
+              cache.lines.clear();
+              std::string text;
+              if (!m.file.empty()) {
+                  text = readId3Uslt(m.file);
+                  if (text.empty()) {
+                      const std::string lrc = siblingLrc(m.file);
+                      if (!lrc.empty()) text = readAll(lrc, 512u * 1024u);
+                  }
+              }
+              if (!text.empty()) {
+                  parseLrc(text, cache.lines);
+                  if (cache.lines.empty()) { // Plain text USLT without timestamps
+                      size_t pos = 0;
+                      while (pos < text.size()) {
+                          const size_t eol = text.find('\n', pos);
+                          const std::string w = trim(text.substr(pos, eol == std::string::npos ? eol : eol - pos));
+                          if (!w.empty()) {
+                              const double t = (double)cache.lines.size() * 4.0;
+                              cache.lines.push_back({t, w});
+                          }
+                          if (eol == std::string::npos) break;
+                          pos = eol + 1;
+                      }
+                  }
+              }
+              return cache.lines;
+          }
+
+          static inline void fitLabel(cairo_t *c, const std::string &text, double x, double y,
+                                      double size, bool bold, double maxWidth,
+                                      double r, double g, double b) {
+              cairo_select_font_face(c, "Noto Sans CJK SC", CAIRO_FONT_SLANT_NORMAL,
+                                     bold ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
+              cairo_text_extents_t ext;
+              for (;;) {
+                  cairo_set_font_size(c, size);
+                  cairo_text_extents(c, text.c_str(), &ext);
+                  if (ext.width <= maxWidth || size <= 14) break;
+                  size *= maxWidth / ext.width;
+              }
+              cairo_set_source_rgb(c, r, g, b);
+              cairo_move_to(c, x - ext.width / 2 - ext.x_bearing, y - ext.height / 2 - ext.y_bearing);
+              cairo_show_text(c, text);
+              cairo_new_path(c);
+          }
+
+          static inline void draw(cairo_t *c, int x, int y) {
+              auto *surf = cairo_get_target(c);
+              const double w = cairo_image_surface_get_width(surf);
+              const double h = cairo_image_surface_get_height(surf);
+              const double dock = h < 100 ? h : 100;
+              cairo_set_source_rgb(c, 0.055, 0.065, 0.085);
+              cairo_paint(c);
+              static Cache cache;
+              const Media m = readMedia();
+              const std::vector<Line> &lines = loadLyrics(m, cache);
+
+              // Header: song title, artist and playback progress.
+              if (m.valid) {
+                  fitLabel(c, m.title.empty() ? "USB 音乐" : m.title, w / 2, 84, 42, true, w - 120,
+                           0.95, 0.96, 0.98);
+                  if (!m.artist.empty())
+                      fitLabel(c, m.artist, w / 2, 138, 25, false, w - 160, 0.58, 0.63, 0.70);
+                  const double barY = 178, barX = 90, barW = w - 180;
+                  cairo_set_source_rgb(c, 0.20, 0.23, 0.28);
+                  cairo_rectangle(c, barX, barY, barW, 4);
+                  cairo_fill(c);
+                  const double frac = m.position >= 0 && m.duration > 0
+                      ? (m.position < m.duration ? m.position / m.duration : 1.0) : 0;
+                  cairo_set_source_rgb(c, 0.33, 0.84, 1.0);
+                  cairo_rectangle(c, barX, barY, barW * frac, 4);
+                  cairo_fill(c);
+              } else {
+                  fitLabel(c, "歌词已开启", w / 2, h / 2 - 100, 46, true, w - 120,
+                           0.95, 0.96, 0.98);
+                  fitLabel(c, "播放 USB 音乐后显示滚动歌词", w / 2, h / 2 - 26, 27, false, w - 120,
+                           0.62, 0.67, 0.74);
+                  fitLabel(c, "打开高德导航 / CarPlay 投影时自动让位", w / 2, h / 2 + 34, 22, false,
+                           w - 120, 0.44, 0.49, 0.55);
+                  return;
+              }
+
+              const double top = 225, bottom = h - dock - 40;
+              const double center = top + (bottom - top) * 0.38;
+              const double step = 84;
+              int active = -1;
+              const double now = m.position >= 0 ? m.position : 0;
+              for (size_t i = 0; i < lines.size(); ++i)
+                  if (lines[i].t <= now) active = (int)i;
+                  else break;
+              if (active < 0 && !lines.empty()) active = 0;
+              if (lines.empty()) {
+                  fitLabel(c, "这首歌未找到内嵌歌词或同名 .lrc", w / 2, center, 30, false, w - 120,
+                           0.60, 0.65, 0.72);
+              } else {
+                  for (int d = -3; d <= 3; ++d) {
+                      const int i = active + d;
+                      if (i < 0 || i >= (int)lines.size()) continue;
+                      const double ad = d < 0 ? -d : d;
+                      const double size = d == 0 ? 48 : (ad == 1 ? 34 : 27);
+                      const double r = d == 0 ? 0.33 : (ad == 1 ? 0.76 : 0.42);
+                      const double g = d == 0 ? 0.84 : (ad == 1 ? 0.79 : 0.46);
+                      const double b = d == 0 ? 1.00 : (ad == 1 ? 0.84 : 0.53);
+                      fitLabel(c, lines[i].text, w / 2, center + d * step, size, d == 0,
+                               w - 120, r, g, b);
+                  }
+              }
+              (void)x; (void)y;
+          }
+
+          } // namespace allplay::lyrics
+          '''
+          Path('src/receiver/lyrics_page.h').write_text(lyrics_header, encoding='utf-8')
+          print('wrote src/receiver/lyrics_page.h')
+
+          # 2. receiver.cpp: show lyrics page whenever not projecting, refresh at 250ms.
+          sub('src/receiver/receiver.cpp',
+              '#include "audio_output.h"\n',
+              '#include "audio_output.h"\n#include "lyrics_page.h"\n')
+          sub('src/receiver/receiver.cpp',
+              'static void statusPage(cairo_t *c, Page page, int x, int y) {\n'
+              '    cairo_set_source_rgb(c, 1, 1, 1);\n',
+              'static void statusPage(cairo_t *c, Page page, int x, int y) {\n'
+              '    // v15: when lyrics are enabled, the right-hand pane becomes a lyrics\n'
+              '    // page instead of the waiting screen. Page::Video never calls this,\n'
+              '    // so starting CarPlay navigation hides lyrics automatically.\n'
+              '    if (page != Page::Error && allplay::lyrics::enabled()) {\n'
+              '        allplay::lyrics::draw(c, x, y);\n'
+              '        return;\n'
+              '    }\n'
+              '    cairo_set_source_rgb(c, 1, 1, 1);\n')
+          sub('src/receiver/receiver.cpp',
+              '                    refresh = Clock::now() + 2s; // Heartbeat on static video and waiting pages.\n',
+              '                    refresh = Clock::now() + (allplay::lyrics::enabled() ? 250ms : 2000ms);\n')
+
+          # 3. qtcar_inputs.cpp: publish discovered media DataValues into a small
+          #    key=value bridge file that the receiver reads for lyric synchronization.
+          p = Path('src/plugin/qtcar_inputs.cpp')
+          s = p.read_text(encoding='utf-8')
+          def once(old, new, label):
+              global s
+              c = s.count(old)
+              assert c == 1, f'anchor count={c} for {label}'
+              s = s.replace(old, new, 1)
+
+          once('#include <string>\n#include <string_view>\n',
+               '#include <string>\n#include <string_view>\n#include <utility>\n#include <vector>\n',
+               'probe vector includes')
+
+          once('    std::set<std::string> files;\n'
+               '    bool scanned = false;\n'
+               '    unsigned runs = 0;\n',
+               '    std::set<std::string> files;\n'
+               '    std::vector<std::pair<std::string, unsigned>> mediaFields;\n'
+               '    bool scanned = false;\n'
+               '    unsigned runs = 0;\n',
+               'probe media fields')
+
+          once('    void run() {\n'
+               '        ++runs;\n'
+               '        if (!scanned) scanHost();\n',
+               '    enum MediaField {\n'
+               '        MF_TITLE = 1, MF_ARTIST = 2, MF_POSITION = 4,\n'
+               '        MF_DURATION = 8, MF_FILE = 16\n'
+               '    };\n'
+               '    static unsigned classifyMedia(const std::string &n) {\n'
+               '        std::string l;\n'
+               '        for (size_t i = 0; i < n.size(); ++i)\n'
+               '            l.push_back(n[i] >= \'A\' && n[i] <= \'Z\' ? char(n[i] + 32) : n[i]);\n'
+               '        if (l.find("volume") != std::string::npos ||\n'
+               '            l.find("mute") != std::string::npos ||\n'
+               '            l.find("nav") != std::string::npos) return 0;\n'
+               '        if (l.find("filename") != std::string::npos ||\n'
+               '            l.find("file") != std::string::npos ||\n'
+               '            l.find("path") != std::string::npos ||\n'
+               '            l.find("uri") != std::string::npos) return MF_FILE;\n'
+               '        if (l.find("artist") != std::string::npos ||\n'
+               '            l.find("singer") != std::string::npos) return MF_ARTIST;\n'
+               '        if (l.find("title") != std::string::npos ||\n'
+               '            l.find("trackname") != std::string::npos ||\n'
+               '            l.find("songname") != std::string::npos) return MF_TITLE;\n'
+               '        if (l.find("position") != std::string::npos ||\n'
+               '            l.find("elapsed") != std::string::npos ||\n'
+               '            l.find("progress") != std::string::npos) return MF_POSITION;\n'
+               '        if (l.find("duration") != std::string::npos ||\n'
+               '            l.find("length") != std::string::npos) return MF_DURATION;\n'
+               '        return 0;\n'
+               '    }\n'
+               '    static double toSeconds(const QByteArray &b) {\n'
+               '        const char *s = b.constData();\n'
+               '        if (!s || !*s) return -1;\n'
+               '        if (std::strchr(s, \':\')) {\n'
+               '            double v = 0; const char *p = s;\n'
+               '            while (*p) {\n'
+               '                char *e = nullptr;\n'
+               '                const double n = std::strtod(p, &e);\n'
+               '                if (e == p) break;\n'
+               '                v = v * 60 + n;\n'
+               '                p = *e == \':\' ? e + 1 : e;\n'
+               '            }\n'
+               '            return v;\n'
+               '        }\n'
+               '        char *e = nullptr;\n'
+               '        const double n = std::strtod(s, &e);\n'
+               '        if (e == s) return -1;\n'
+               '        return n > 100000 ? n / 1000.0 : n;\n'
+               '    }\n'
+               '    void publishMedia() {\n'
+               '        if (mediaFields.empty()) return;\n'
+               '        std::string title, artist, file;\n'
+               '        double position = -1, duration = -1;\n'
+               '        for (size_t i = 0; i < mediaFields.size(); ++i) {\n'
+               '            const char *issue = nullptr;\n'
+               '            const QByteArray v = readQtCarValue(mediaFields[i].first.c_str(), &issue).toString().toUtf8();\n'
+               '            if (!v.constData() || !v.constData()[0]) continue;\n'
+               '            const unsigned mask = mediaFields[i].second;\n'
+               '            if (mask == MF_TITLE && title.empty()) title = v.constData();\n'
+               '            else if (mask == MF_ARTIST && artist.empty()) artist = v.constData();\n'
+               '            else if (mask == MF_FILE && file.empty()) file = v.constData();\n'
+               '            else if (mask == MF_POSITION && position < 0) position = toSeconds(v);\n'
+               '            else if (mask == MF_DURATION && duration < 0) duration = toSeconds(v);\n'
+               '        }\n'
+               '        if (title.empty() && file.empty()) return;\n'
+               '        const char *path = "/tmp/allplay-tesla/phone-state/media-state.txt";\n'
+               '        std::FILE *f = std::fopen("/tmp/allplay-tesla/phone-state/media-state.tmp", "w");\n'
+               '        if (!f) return;\n'
+               '        if (!file.empty()) std::fprintf(f, "file=%s\\n", file.c_str());\n'
+               '        if (!title.empty()) std::fprintf(f, "title=%s\\n", title.c_str());\n'
+               '        if (!artist.empty()) std::fprintf(f, "artist=%s\\n", artist.c_str());\n'
+               '        if (position >= 0) std::fprintf(f, "position=%.3f\\n", position);\n'
+               '        if (duration >= 0) std::fprintf(f, "duration=%.3f\\n", duration);\n'
+               '        std::fclose(f);\n'
+               '        std::rename("/tmp/allplay-tesla/phone-state/media-state.tmp", path);\n'
+               '    }\n'
+               '    void run() {\n'
+               '        ++runs;\n'
+               '        if (!scanned) scanHost();\n'
+               '        mediaFields.clear();\n',
+               'probe media bridge')
+
+          once('            const bool media = isMedia(*it);\n'
+               '            if (media) ++mediaHits;\n',
+               '            const bool media = isMedia(*it);\n'
+               '            if (media) {\n'
+               '                ++mediaHits;\n'
+               '                const unsigned field = classifyMedia(*it);\n'
+               '                if (field) mediaFields.push_back(std::make_pair(*it, field));\n'
+               '            }\n',
+               'probe classify')
+
+          once('        // v13: probe the DataValue registry once at ~2s, then every 30s.\n'
+               '        if (++probeTicks == 40 || probeTicks % 600 == 0) valueProbe.run();\n',
+               '        // v13: probe the DataValue registry once at ~2s, then every 30s.\n'
+               '        // v15: republish discovered media values every second for lyric sync.\n'
+               '        const unsigned tick = ++probeTicks;\n'
+               '        if (tick == 40 || tick % 600 == 0) valueProbe.run();\n'
+               '        else if (tick % 20 == 0) valueProbe.publishMedia();\n',
+               'probe tick')
+
+          p.write_text(s, encoding='utf-8')
+          print('v15 lyrics bridge patched', p)
+          PY
       - name: Install build dependencies
         run: |
           sudo apt-get -o Acquire::Retries=2 update
@@ -2047,7 +2592,7 @@ jobs:
           cp -f build/carplay-supervisor dist/allplay-tesla/bin/carplay-supervisor
           chmod 755 dist/allplay-tesla/bin/carplay-supervisor
           # v12: stamp the deployed tree so the car can be diagnosed later.
-          printf 'upstream=%s\npatch_level=v14 (v6-v11 series + v13 probe + v14 lyrics toggle)\nbuilt=%s\n' \
+          printf 'upstream=%s\npatch_level=v15 (v6-v11 series + v13 probe + v14 toggle + v15 lyrics page)\nbuilt=%s\n' \
             "${{ steps.upstream.outputs.sha }}" "$(date -u +%FT%Z)" \
             > dist/allplay-tesla/BUILD_INFO.txt
           tar -C dist -czf "$GITHUB_WORKSPACE/allplay-tesla-deploy.tar.gz" allplay-tesla
